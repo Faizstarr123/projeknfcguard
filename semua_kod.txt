@@ -1,0 +1,4245 @@
+﻿
+==================== C:\projek\services\absence_service.py ====================
+
+"""services/absence_service.py - Absence requests and supporting PDFs."""
+
+import logging
+import re
+import uuid
+from services import telegram_service
+import config
+import database
+from services import attendance_service as att
+
+logger = logging.getLogger("nfcguard.absence")
+
+MIN_REASON = 5
+MAX_REASON = 500
+_FILENAME = re.compile(r"^[A-Za-z0-9_-]{1,80}\.pdf$")
+
+
+class AbsenceError(Exception):
+    """A problem the user can understand. The message is shown on screen."""
+
+
+# ---------------------------------------------------------------
+# PDF files
+# ---------------------------------------------------------------
+
+def save_pdf(data: bytes) -> str:
+    """Check a PDF and save it with a random name. Returns the file name."""
+    max_bytes = config.MAX_PDF_MB * 1024 * 1024
+    if not data or len(data) > max_bytes:
+        raise AbsenceError(f"The PDF must be smaller than {config.MAX_PDF_MB} MB.")
+    if not data.startswith(b"%PDF-"):
+        raise AbsenceError("The file is not a valid PDF.")
+    name = f"{uuid.uuid4().hex}.pdf"
+    (config.UPLOAD_DIR / name).write_bytes(data)
+    return name
+
+
+def read_pdf(filename: str | None) -> bytes | None:
+    """Read a saved PDF. Returns None if the name or file is not safe."""
+    if not filename or not _FILENAME.match(filename):
+        return None
+    path = (config.UPLOAD_DIR / filename).resolve()
+    if path.parent != config.UPLOAD_DIR.resolve() or not path.is_file():
+        return None
+    data = path.read_bytes()
+    return data if data.startswith(b"%PDF-") else None
+
+
+# ---------------------------------------------------------------
+# Requests
+# ---------------------------------------------------------------
+
+def create_request(
+    student_id: str, session_id: int, reason: str, document_name: str | None = None
+) -> int:
+    """Save a new Pending request. Used by the Telegram bot (Stage 8)."""
+    reason = (reason or "").strip()
+    if not MIN_REASON <= len(reason) <= MAX_REASON:
+        raise AbsenceError(
+            f"The reason must be {MIN_REASON} to {MAX_REASON} characters."
+        )
+
+    absent = database.fetch_one(
+        "SELECT 1 AS ok FROM attendance a "
+        "JOIN class_sessions cs ON cs.session_id = a.session_id "
+        "WHERE a.session_id = %s AND a.student_id = %s "
+        "AND a.status = 'Absent' AND cs.status = 'Ended'",
+        (session_id, student_id),
+    )
+    if absent is None:
+        raise AbsenceError("You were not marked absent in that class.")
+
+    if database.fetch_one(
+        "SELECT request_id FROM absence_requests "
+        "WHERE session_id = %s AND student_id = %s",
+        (session_id, student_id),
+    ):
+        raise AbsenceError("A request for this class was already submitted.")
+
+    now = att.now_local().replace(microsecond=0)
+    try:
+        _, new_id = database.execute(
+            "INSERT INTO absence_requests "
+            "(session_id, student_id, reason, document_path, submitted_at, status) "
+            "VALUES (%s, %s, %s, %s, %s, 'Pending')",
+            (session_id, student_id, reason, document_name, now),
+        )
+    except database.DatabaseError as err:
+        raise AbsenceError("The request could not be saved.") from err
+    telegram_service.notify_new_request(new_id)
+    return new_id
+
+
+def get_requests(
+    lecturer_id: str, offering_id: int | None = None, status: str | None = None
+) -> list[dict]:
+    """Requests for this lecturer's own courses, newest class date first."""
+    query = (
+        "SELECT r.request_id, r.session_id, r.student_id, s.student_name, "
+        "       c.course_id, c.course_name, o.section, cs.class_date, "
+        "       r.reason, r.document_path, r.submitted_at, r.status, "
+        "       rl.lecturer_name AS reviewer_name, r.reviewed_at "
+        "FROM absence_requests r "
+        "JOIN students s ON s.student_id = r.student_id "
+        "JOIN class_sessions cs ON cs.session_id = r.session_id "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "LEFT JOIN lecturers rl ON rl.lecturer_id = r.reviewed_by "
+        "WHERE o.lecturer_id = %s"
+    )
+    params: list = [lecturer_id]
+    if offering_id is not None:
+        query += " AND o.offering_id = %s"
+        params.append(offering_id)
+    if status in ("Pending", "Accepted", "Rejected"):
+        query += " AND r.status = %s"
+        params.append(status)
+    query += " ORDER BY cs.class_date DESC, c.course_id, r.submitted_at DESC"
+    return database.fetch_all(query, tuple(params))
+
+
+def count_pending(lecturer_id: str) -> int:
+    row = database.fetch_one(
+        "SELECT COUNT(*) AS n FROM absence_requests r "
+        "JOIN class_sessions cs ON cs.session_id = r.session_id "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "WHERE o.lecturer_id = %s AND r.status = 'Pending'",
+        (lecturer_id,),
+    )
+    return int(row["n"])
+
+
+def count_by_status(lecturer_id: str) -> dict:
+    """Pending / Accepted / Rejected totals for this lecturer's courses."""
+    rows = database.fetch_all(
+        "SELECT r.status, COUNT(*) AS n FROM absence_requests r "
+        "JOIN class_sessions cs ON cs.session_id = r.session_id "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "WHERE o.lecturer_id = %s GROUP BY r.status",
+        (lecturer_id,),
+    )
+    counts = {"Pending": 0, "Accepted": 0, "Rejected": 0}
+    for row in rows:
+        if row["status"] in counts:
+            counts[row["status"]] = int(row["n"])
+    return counts
+
+
+def review_request(request_id: int, lecturer_id: str, decision: str) -> dict:
+    """
+    Accept or reject a Pending request of this lecturer's own course.
+    Sends a Telegram notification to the student after saving.
+    """
+    if decision not in ("Accepted", "Rejected"):
+        raise AbsenceError("Invalid decision.")
+
+    now = att.now_local().replace(microsecond=0)
+    with database.get_db() as conn:
+        cur = conn.cursor(dictionary=True, buffered=True)
+        try:
+            cur.execute(
+                "SELECT r.request_id, r.student_id, r.status, cs.class_date, "
+                "       c.course_name "
+                "FROM absence_requests r "
+                "JOIN class_sessions cs ON cs.session_id = r.session_id "
+                "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+                "JOIN courses c ON c.course_id = o.course_id "
+                "WHERE r.request_id = %s AND o.lecturer_id = %s "
+                "FOR UPDATE OF r",
+                (request_id, lecturer_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise AbsenceError("Request not found for your courses.")
+            if row["status"] != "Pending":
+                raise AbsenceError(f"This request was already {row['status']}.")
+
+            cur.execute(
+                "UPDATE absence_requests "
+                "SET status = %s, reviewed_by = %s, reviewed_at = %s "
+                "WHERE request_id = %s AND status = 'Pending'",
+                (decision, lecturer_id, now, request_id),
+            )
+            logger.info("Request %s %s by %s", request_id, decision, lecturer_id)
+            result = {
+                "request_id": request_id,
+                "student_id": row["student_id"],
+                "course_name": row["course_name"],
+                "class_date": row["class_date"],
+                "decision": decision,
+            }
+        finally:
+            cur.close()
+
+    telegram_service.notify_review(result)
+    return result
+
+==================== C:\projek\services\attendance_service.py ====================
+
+"""services/attendance_service.py - Queries used by the dashboard."""
+
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import config
+import database
+
+
+def now_local() -> datetime:
+    """Current Malaysian time (no timezone attached, to match MySQL values)."""
+    return datetime.now(ZoneInfo(config.APP_TIMEZONE)).replace(tzinfo=None)
+
+
+def to_time(value) -> time:
+    """MySQL TIME can come back as timedelta, time or datetime. Make it a time."""
+    if isinstance(value, timedelta):
+        total = int(value.total_seconds())
+        return time(total // 3600 % 24, total % 3600 // 60, total % 60)
+    if isinstance(value, datetime):
+        return value.time()
+    return value
+
+
+def session_start_end(session: dict) -> tuple[datetime, datetime | None]:
+    """Return the session's start and end as full datetimes."""
+    start = datetime.combine(session["class_date"], to_time(session["start_time"]))
+    end = None
+    if session.get("end_time") is not None:
+        end = datetime.combine(session["class_date"], to_time(session["end_time"]))
+    return start, end
+
+
+def format_remaining(end: datetime | None, now: datetime) -> str:
+    """Return remaining time as HH:MM:SS."""
+    if end is None:
+        return "-"
+    seconds = int((end - now).total_seconds())
+    if seconds <= 0:
+        return "Time is up"
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def get_offerings(lecturer_id: str) -> list[dict]:
+    """Courses (offerings) taught by this lecturer."""
+    return database.fetch_all(
+        "SELECT o.offering_id, c.course_id, c.course_name, o.semester, o.section "
+        "FROM course_offerings o "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "WHERE o.lecturer_id = %s "
+        "ORDER BY c.course_name, o.section",
+        (lecturer_id,),
+    )
+
+
+def get_current_session(offering_id: int) -> dict | None:
+    """The Active session if there is one, otherwise the most recent session."""
+    active = database.fetch_one(
+        "SELECT session_id, offering_id, class_date, start_time, end_time, status "
+        "FROM class_sessions WHERE offering_id = %s AND status = 'Active' "
+        "ORDER BY session_id DESC LIMIT 1",
+        (offering_id,),
+    )
+    if active:
+        return active
+    return database.fetch_one(
+        "SELECT session_id, offering_id, class_date, start_time, end_time, status "
+        "FROM class_sessions WHERE offering_id = %s "
+        "ORDER BY class_date DESC, session_id DESC LIMIT 1",
+        (offering_id,),
+    )
+
+
+def get_dashboard_data(offering_id: int) -> dict:
+    """Collect everything the dashboard needs in one dictionary."""
+    now = now_local()
+    session = get_current_session(offering_id)
+
+    total = database.fetch_one(
+        "SELECT COUNT(*) AS n FROM enrollments WHERE offering_id = %s",
+        (offering_id,),
+    )["n"]
+
+    data = {
+        "now": now,
+        "session": session,
+        "total": total,
+        "present": 0,
+        "absent": 0,
+        "not_scanned": total,
+        "rate": 0.0,
+        "recent": [],
+    }
+    if session is None:
+        return data
+
+    counts = database.fetch_one(
+        "SELECT COALESCE(SUM(status = 'Present'), 0) AS present, "
+        "       COALESCE(SUM(status = 'Absent'), 0) AS absent "
+        "FROM attendance WHERE session_id = %s",
+        (session["session_id"],),
+    )
+    present = int(counts["present"])
+    absent = int(counts["absent"])
+
+    # "Not Scanned" is calculated, never stored in MySQL.
+    data["present"] = present
+    data["absent"] = absent
+    data["not_scanned"] = max(total - present - absent, 0)
+    data["rate"] = round(present / total * 100, 1) if total else 0.0
+
+    data["recent"] = database.fetch_all(
+        "SELECT a.student_id, s.student_name, a.scan_time "
+        "FROM attendance a JOIN students s ON s.student_id = a.student_id "
+        "WHERE a.session_id = %s AND a.status = 'Present' "
+        "ORDER BY a.scan_time DESC LIMIT 10",
+        (session["session_id"],),
+    )
+    return data
+
+
+# ---------------------------------------------------------------
+# Stage 4: Attendance page
+# ---------------------------------------------------------------
+
+EXCUSED = "Absent (With Permission)"
+
+
+def resolve_status(recorded_status, session_status: str, excused: bool = False) -> str:
+    """Present/Absent as saved; Not Scanned while Active; Excused if request Accepted."""
+    if recorded_status == "Absent" and excused:
+        return EXCUSED
+    if recorded_status:
+        return recorded_status
+    return "Not Scanned" if session_status == "Active" else "Absent"
+
+
+def get_session_attendance(session_id: int, offering_id: int, session_status: str) -> list[dict]:
+    """Every enrolled student with their status for one session."""
+    rows = database.fetch_all(
+        "SELECT s.student_id, s.student_name, a.scan_time, a.status AS recorded, "
+        "       a.method, (r.request_id IS NOT NULL) AS excused "
+        "FROM enrollments e "
+        "JOIN students s ON s.student_id = e.student_id "
+        "LEFT JOIN attendance a "
+        "       ON a.session_id = %s AND a.student_id = e.student_id "
+        "LEFT JOIN absence_requests r "
+        "       ON r.session_id = %s AND r.student_id = e.student_id "
+        "      AND r.status = 'Accepted' "
+        "WHERE e.offering_id = %s "
+        "ORDER BY s.student_id",
+        (session_id, session_id, offering_id),
+    )
+    for row in rows:
+        row["status"] = resolve_status(row["recorded"], session_status, bool(row["excused"]))
+    return rows
+
+
+def session_label(session: dict) -> str:
+    """Text shown in the date dropdown."""
+    start = to_time(session["start_time"]).strftime("%I:%M %p")
+    end = (
+        to_time(session["end_time"]).strftime("%I:%M %p")
+        if session["end_time"] is not None
+        else "-"
+    )
+    return (
+        f"{session['class_date'].strftime('%d %b %Y')}, "
+        f"{start} - {end} ({session['status']})"
+    )
+
+
+def get_enrolled_students(offering_id: int) -> list[dict]:
+    """Students enrolled in a course."""
+    return database.fetch_all(
+        "SELECT s.student_id, s.student_name "
+        "FROM enrollments e JOIN students s ON s.student_id = e.student_id "
+        "WHERE e.offering_id = %s ORDER BY s.student_id",
+        (offering_id,),
+    )
+
+
+def get_student_history(offering_id: int, student_id: str) -> list[dict]:
+    """One student's status for every session of a course."""
+    rows = database.fetch_all(
+        "SELECT cs.session_id, cs.class_date, cs.start_time, cs.end_time, "
+        "       cs.status AS session_status, a.scan_time, a.status AS recorded, "
+        "       (r.request_id IS NOT NULL) AS excused "
+        "FROM class_sessions cs "
+        "LEFT JOIN attendance a "
+        "       ON a.session_id = cs.session_id AND a.student_id = %s "
+        "LEFT JOIN absence_requests r "
+        "       ON r.session_id = cs.session_id AND r.student_id = %s "
+        "      AND r.status = 'Accepted' "
+        "WHERE cs.offering_id = %s "
+        "ORDER BY cs.class_date DESC, cs.session_id DESC",
+        (student_id, student_id, offering_id),
+    )
+    for row in rows:
+        row["status"] = resolve_status(
+            row["recorded"], row["session_status"], bool(row["excused"])
+        )
+    return rows
+
+
+def get_sessions(offering_id: int) -> list[dict]:
+    """All class sessions for a course offering, newest first."""
+    return database.fetch_all(
+        "SELECT session_id, offering_id, schedule_id, class_date, "
+        "       start_time, end_time, status "
+        "FROM class_sessions WHERE offering_id = %s "
+        "ORDER BY class_date DESC, session_id DESC",
+        (offering_id,),
+    )
+
+==================== C:\projek\services\auth_service.py ====================
+
+"""services/auth_service.py - Password hashing and login checking."""
+
+import logging
+import re
+
+import bcrypt
+
+import database
+
+logger = logging.getLogger("nfcguard.auth")
+
+MIN_PASSWORD_LENGTH = 8
+_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
+
+
+def hash_password(plain_password: str) -> str:
+    """Turn a plain password into a safe bcrypt hash (60 characters)."""
+    hashed = bcrypt.hashpw(plain_password.encode("utf-8"), bcrypt.gensalt())
+    return hashed.decode("utf-8")
+
+
+def verify_password(plain_password: str, stored_hash: str) -> bool:
+    """Return True if the typed password matches the stored hash."""
+    try:
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"), stored_hash.encode("utf-8")
+        )
+    except (ValueError, AttributeError):
+        # Happens when the stored value is not a real bcrypt hash (e.g. DEMO_HASH)
+        return False
+
+
+def is_valid_username(username: str) -> bool:
+    """Usernames: 3-50 characters, letters, numbers, dot, dash, underscore."""
+    return bool(_USERNAME_PATTERN.match(username or ""))
+
+
+def authenticate(username: str, password: str) -> dict | None:
+    """
+    Check the username and password.
+    Returns {"lecturer_id", "lecturer_name"} if correct, otherwise None.
+    """
+    username = (username or "").strip()
+    if not is_valid_username(username) or not password:
+        return None
+
+    lecturer = database.fetch_one(
+        "SELECT lecturer_id, lecturer_name, password_hash "
+        "FROM lecturers WHERE username = %s",
+        (username,),
+    )
+    if lecturer is None:
+        return None
+
+    if not verify_password(password, lecturer["password_hash"]):
+        logger.warning("Failed login for username '%s'", username)
+        return None
+
+    return {
+        "lecturer_id": lecturer["lecturer_id"],
+        "lecturer_name": lecturer["lecturer_name"],
+    }
+
+
+def set_lecturer_password(username: str, new_password: str) -> bool:
+    """Replace a lecturer's password with a new bcrypt hash."""
+    if len(new_password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(
+            f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
+        )
+    rows, _ = database.execute(
+        "UPDATE lecturers SET password_hash = %s WHERE username = %s",
+        (hash_password(new_password), username),
+    )
+    return rows > 0
+
+==================== C:\projek\services\login_guard.py ====================
+
+"""services/login_guard.py - Server-side login lockout (survives page refresh)."""
+
+import math
+import threading
+import time
+
+import streamlit as st
+
+MAX_ATTEMPTS = 5
+LOCKOUT_SECONDS = 60  # 1 minute for testing. Change to 300 (5 minutes) later.
+
+
+@st.cache_resource
+def _store() -> dict:
+    """One shared store for the whole server (not per browser tab)."""
+    return {"lock": threading.Lock(), "records": {}}
+
+
+def _key(username: str) -> str:
+    return (username or "").strip().lower()
+
+
+def seconds_locked(username: str) -> int:
+    """Return how many seconds this username is still locked (0 = not locked)."""
+    store = _store()
+    key = _key(username)
+    with store["lock"]:
+        record = store["records"].get(key)
+        if record is None:
+            return 0
+        left = math.ceil(record["locked_until"] - time.time())
+        if left > 0:
+            return left
+        if record["locked_until"] > 0:
+            # Lock has expired, so start fresh
+            del store["records"][key]
+        return 0
+
+
+def record_failure(username: str) -> None:
+    """Count one wrong attempt. Lock the username after MAX_ATTEMPTS."""
+    store = _store()
+    key = _key(username)
+    now = time.time()
+    with store["lock"]:
+        record = store["records"].setdefault(
+            key, {"failed": 0, "locked_until": 0.0}
+        )
+        # If an old lock has already expired, start counting from zero again
+        if 0 < record["locked_until"] <= now:
+            record["failed"] = 0
+            record["locked_until"] = 0.0
+
+        record["failed"] += 1
+        if record["failed"] >= MAX_ATTEMPTS:
+            record["locked_until"] = now + LOCKOUT_SECONDS
+
+
+def clear(username: str) -> None:
+    """Forget failed attempts (called after a successful login)."""
+    store = _store()
+    with store["lock"]:
+        store["records"].pop(_key(username), None)
+
+
+def longest_lock() -> int:
+    """Seconds left on the longest active lock (0 = nothing is locked)."""
+    store = _store()
+    now = time.time()
+    with store["lock"]:
+        left = [
+            math.ceil(r["locked_until"] - now)
+            for r in store["records"].values()
+            if r["locked_until"] > now
+        ]
+    return max(left, default=0)
+
+==================== C:\projek\services\presence_service.py ====================
+
+"""services/presence_service.py - Short-term memory of PIR motion and recognised faces.
+
+The ESP32 reports motion, and Laptop 1 reports recognised faces.
+Both facts are only valid for a few seconds, so they are kept in memory
+(no database table). If backend.py restarts, the memory is empty again,
+which is safe: students simply scan again.
+"""
+
+import threading
+import time
+
+import config
+
+_lock = threading.Lock()
+_last_motion: float = 0.0           # time.monotonic() of the last PIR event
+_faces: dict[str, dict] = {}        # student_id -> {"at": monotonic, "score": float}
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+# ---------------------------------------------------------------
+# PIR motion
+# ---------------------------------------------------------------
+
+def record_motion() -> None:
+    global _last_motion
+    with _lock:
+        _last_motion = _now()
+
+
+def motion_age() -> float | None:
+    """Seconds since the last motion, or None if there was none yet."""
+    with _lock:
+        if _last_motion == 0.0:
+            return None
+        return _now() - _last_motion
+
+
+def has_recent_motion() -> bool:
+    age = motion_age()
+    return age is not None and age <= config.PIR_WINDOW_SECONDS
+
+
+# ---------------------------------------------------------------
+# Faces
+# ---------------------------------------------------------------
+
+def record_face(student_id: str, score: float) -> None:
+    with _lock:
+        _faces[student_id] = {"at": _now(), "score": score}
+
+
+def _purge_old_faces() -> None:
+    """Caller must hold the lock."""
+    limit = _now() - config.FACE_WINDOW_SECONDS
+    for sid in [s for s, f in _faces.items() if f["at"] < limit]:
+        del _faces[sid]
+
+
+def face_state(student_id: str) -> str:
+    """
+    Describe the faces seen recently, from the point of view of one card owner:
+      "match"    - the owner's face was seen in the last FACE_WINDOW_SECONDS
+      "mismatch" - only OTHER students' faces were seen
+      "none"     - no face was seen at all
+    """
+    with _lock:
+        _purge_old_faces()
+        if student_id in _faces:
+            return "match"
+        return "mismatch" if _faces else "none"
+
+
+def consume_face(student_id: str) -> None:
+    """Use up a face after a successful scan so it cannot be reused."""
+    with _lock:
+        _faces.pop(student_id, None)
+
+
+# ---------------------------------------------------------------
+# Camera and debugging
+# ---------------------------------------------------------------
+
+def snapshot() -> dict:
+    """What the backend currently remembers (used by /api/presence)."""
+    with _lock:
+        _purge_old_faces()
+        now = _now()
+        age = None if _last_motion == 0.0 else round(now - _last_motion, 1)
+        faces = {
+            sid: {"seconds_ago": round(now - f["at"], 1), "score": f["score"]}
+            for sid, f in _faces.items()
+        }
+    return {
+        "motion_seconds_ago": age,
+        "motion_recent": age is not None and age <= config.PIR_WINDOW_SECONDS,
+        "faces": faces,
+    }
+
+==================== C:\projek\services\report_service.py ====================
+
+"""services/report_service.py - Excel and PDF attendance reports."""
+
+from io import BytesIO
+
+import pandas as pd
+from openpyxl.styles import Alignment, Font, PatternFill
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import cm
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+import config
+import database
+from services import attendance_service as att
+
+NAVY_HEX = "1B2A4A"
+METHOD_LABELS = {"card_face": "Card + Face", "manual": "Manual"}
+INTERIM_TEXT = (
+    "INTERIM REPORT (class still active - Not Scanned students may still arrive)"
+)
+
+
+# ---------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------
+
+def get_course_info(offering_id: int) -> dict:
+    return database.fetch_one(
+        "SELECT c.course_id, c.course_name, o.section, o.semester, "
+        "       l.lecturer_name "
+        "FROM course_offerings o "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "JOIN lecturers l ON l.lecturer_id = o.lecturer_id "
+        "WHERE o.offering_id = %s",
+        (offering_id,),
+    )
+
+
+def session_table(session: dict, offering_id: int) -> pd.DataFrame:
+    """Student rows for one session."""
+    rows = att.get_session_attendance(
+        session["session_id"], offering_id, session["status"]
+    )
+    return pd.DataFrame({
+        "Student ID": [r["student_id"] for r in rows],
+        "Student Name": [r["student_name"] for r in rows],
+        "Scan Time": [
+            r["scan_time"].strftime("%H:%M:%S") if r["scan_time"] else "-"
+            for r in rows
+        ],
+        "Status": [r["status"] for r in rows],
+        "Method": [METHOD_LABELS.get(r.get("method"), "-") for r in rows],
+    })
+
+
+def course_summary(offering_id: int) -> pd.DataFrame:
+    """One row per student: present, absent, with permission and percentage."""
+    rows = database.fetch_all(
+        "SELECT s.student_id, s.student_name, "
+        "  COALESCE(SUM(a.status = 'Present' AND cs.status = 'Ended'), 0) AS present, "
+        "  COALESCE(SUM(a.status = 'Absent' AND cs.status = 'Ended' "
+        "               AND r.request_id IS NULL), 0) AS absent, "
+        "  COALESCE(SUM(a.status = 'Absent' AND cs.status = 'Ended' "
+        "               AND r.request_id IS NOT NULL), 0) AS excused "
+        "FROM enrollments e "
+        "JOIN students s ON s.student_id = e.student_id "
+        "LEFT JOIN class_sessions cs ON cs.offering_id = e.offering_id "
+        "LEFT JOIN attendance a "
+        "       ON a.session_id = cs.session_id AND a.student_id = e.student_id "
+        "LEFT JOIN absence_requests r "
+        "       ON r.session_id = cs.session_id AND r.student_id = e.student_id "
+        "      AND r.status = 'Accepted' "
+        "WHERE e.offering_id = %s "
+        "GROUP BY s.student_id, s.student_name "
+        "ORDER BY s.student_id",
+        (offering_id,),
+    )
+    data = []
+    for r in rows:
+        present, absent, excused = int(r["present"]), int(r["absent"]), int(r["excused"])
+        counted = present + absent
+        data.append({
+            "Student ID": r["student_id"],
+            "Student Name": r["student_name"],
+            "Total Attendance": present,
+            "Total Absence": absent,
+            "With Permission": excused,
+            "Attendance %": round(present / counted * 100, 1) if counted else 0.0,
+        })
+    return pd.DataFrame(data)
+
+
+def _counts(df: pd.DataFrame) -> dict:
+    return {
+        "Total": len(df),
+        "Present": int((df["Status"] == "Present").sum()),
+        "Absent": int((df["Status"] == "Absent").sum()),
+        "With Permission": int((df["Status"] == att.EXCUSED).sum()),
+        "Not Scanned": int((df["Status"] == "Not Scanned").sum()),
+    }
+
+
+def _is_interim(session: dict | None) -> bool:
+    return session is not None and session["status"] == "Active"
+
+
+# ---------------------------------------------------------------
+# Excel
+# ---------------------------------------------------------------
+
+def _style_sheet(ws, header_row: int) -> None:
+    fill = PatternFill("solid", fgColor=NAVY_HEX)
+    for cell in ws[header_row]:
+        cell.fill = fill
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.alignment = Alignment(horizontal="center")
+    for column in ws.columns:
+        longest = max(
+            (len(str(c.value)) for c in column if c.value is not None), default=8
+        )
+        ws.column_dimensions[column[0].column_letter].width = min(longest + 3, 45)
+
+
+def build_excel(course: dict, session: dict | None, session_df: pd.DataFrame | None,
+                summary_df: pd.DataFrame) -> bytes:
+    buf = BytesIO()
+    title = f"{course['course_id']} {course['course_name']} (Section {course['section']})"
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        if session is not None and session_df is not None:
+            session_df.to_excel(writer, sheet_name="Session", index=False, startrow=4)
+            ws = writer.sheets["Session"]
+            ws["A1"] = title
+            ws["A1"].font = Font(bold=True, size=13)
+            ws["A2"] = f"Date: {session['class_date'].strftime('%d %b %Y')}"
+            c = _counts(session_df)
+            ws["A3"] = (
+                f"Total {c['Total']} | Present {c['Present']} | "
+                f"Absent {c['Absent']} | With Permission {c['With Permission']} | "
+                f"Not Scanned {c['Not Scanned']}"
+            )
+            if _is_interim(session):
+                ws["A4"] = INTERIM_TEXT
+                ws["A4"].font = Font(bold=True, color="C0392B")
+            _style_sheet(ws, 5)
+
+        summary_df.to_excel(writer, sheet_name="Course Summary", index=False, startrow=2)
+        ws = writer.sheets["Course Summary"]
+        ws["A1"] = f"{title} - Attendance Summary"
+        ws["A1"].font = Font(bold=True, size=13)
+        _style_sheet(ws, 3)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------
+# PDF
+# ---------------------------------------------------------------
+
+def _pdf_table(df: pd.DataFrame, col_widths: list[float]) -> Table:
+    data = [list(df.columns)] + df.astype(str).values.tolist()
+    table = Table(data, colWidths=col_widths, repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#" + NAVY_HEX)),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#C9CED8")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F3F5F9")]),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    return table
+
+
+def build_pdf(course: dict, session: dict | None, session_df: pd.DataFrame | None,
+              summary_df: pd.DataFrame) -> bytes:
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=1.5 * cm, rightMargin=1.5 * cm,
+                            topMargin=1.5 * cm, bottomMargin=1.5 * cm,
+                            title="NFCGuard Attendance Report")
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph(f"<b>{config.APP_NAME}</b> - Attendance Report", styles["Title"]),
+        Paragraph(
+            f"{course['course_id']} {course['course_name']} "
+            f"(Section {course['section']}, {course['semester']})", styles["Heading3"]),
+        Paragraph(f"Lecturer: {course['lecturer_name']}", styles["Normal"]),
+        Paragraph(f"Generated: {att.now_local().strftime('%d %b %Y, %I:%M %p')}",
+                  styles["Normal"]),
+        Spacer(1, 0.5 * cm),
+    ]
+
+    if session is not None and session_df is not None:
+        c = _counts(session_df)
+        story += [
+            Paragraph(f"Session: {session['class_date'].strftime('%A, %d %b %Y')}",
+                      styles["Heading2"]),
+            Paragraph(
+                f"Total {c['Total']} | Present {c['Present']} | "
+                f"Absent {c['Absent']} | With Permission {c['With Permission']} | "
+                f"Not Scanned {c['Not Scanned']}",
+                styles["Normal"],
+            ),
+        ]
+        if _is_interim(session):
+            story.append(Paragraph(
+                f'<font color="#C0392B"><b>{INTERIM_TEXT}</b></font>',
+                styles["Normal"],
+            ))
+        story += [
+            Spacer(1, 0.3 * cm),
+            _pdf_table(session_df, [2.8 * cm, 5 * cm, 2.4 * cm, 4.2 * cm, 3 * cm]),
+            Spacer(1, 0.7 * cm),
+        ]
+
+    story += [
+        Paragraph("Course Summary", styles["Heading2"]),
+        Spacer(1, 0.2 * cm),
+        _pdf_table(summary_df, [2.8 * cm, 5 * cm, 2.6 * cm, 2.6 * cm, 2.6 * cm, 2.4 * cm]),
+    ]
+    doc.build(story)
+    return buf.getvalue()
+
+==================== C:\projek\services\session_service.py ====================
+
+"""services/session_service.py - Start/end classes and process card scans."""
+
+import logging
+import re
+from datetime import datetime, time, timedelta
+
+import config
+import database
+from services import attendance_service as att
+from services import presence_service as presence
+from services import telegram_service
+
+logger = logging.getLogger("nfcguard.session")
+
+LOCK_NAME = "nfcguard_class_session"
+OFF_SCHEDULE_MINUTES = 120
+DAY_NAMES = {
+    1: "Monday", 2: "Tuesday", 3: "Wednesday", 4: "Thursday",
+    5: "Friday", 6: "Saturday", 7: "Sunday",
+}
+_UID_PATTERN = re.compile(r"^[0-9A-F]{8,20}$")
+
+
+class SessionError(Exception):
+    """A problem the lecturer can understand. The message is shown on screen."""
+
+
+# ---------------------------------------------------------------
+# Reading information
+# ---------------------------------------------------------------
+
+def get_schedule(offering_id: int) -> list[dict]:
+    """The full weekly timetable of a course."""
+    return database.fetch_all(
+        "SELECT schedule_id, day_of_week, start_time, end_time, room "
+        "FROM class_schedule WHERE offering_id = %s "
+        "ORDER BY day_of_week, start_time",
+        (offering_id,),
+    )
+
+
+def find_slot(offering_id: int, now: datetime) -> dict | None:
+    """Today's timetable slot that has not finished yet (or None)."""
+    rows = database.fetch_all(
+        "SELECT schedule_id, start_time, end_time, room "
+        "FROM class_schedule WHERE offering_id = %s AND day_of_week = %s "
+        "ORDER BY start_time",
+        (offering_id, now.isoweekday()),
+    )
+    for row in rows:
+        end_dt = datetime.combine(now.date(), att.to_time(row["end_time"]))
+        if end_dt > now:
+            row["end_dt"] = end_dt
+            return row
+    return None
+
+
+def get_active_session() -> dict | None:
+    """The Active session of the whole room (there can be only one)."""
+    return database.fetch_one(
+        "SELECT cs.session_id, cs.offering_id, cs.class_date, cs.start_time, "
+        "       cs.end_time, cs.status, c.course_id, c.course_name, o.lecturer_id "
+        "FROM class_sessions cs "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "WHERE cs.status = 'Active' "
+        "ORDER BY cs.session_id DESC LIMIT 1"
+    )
+
+
+def get_session_counts(session_id: int, offering_id: int) -> tuple[int, int, int]:
+    """Return (total students, present, not scanned) for a session."""
+    total = database.fetch_one(
+        "SELECT COUNT(*) AS n FROM enrollments WHERE offering_id = %s",
+        (offering_id,),
+    )["n"]
+    present = database.fetch_one(
+        "SELECT COUNT(*) AS n FROM attendance "
+        "WHERE session_id = %s AND status = 'Present'",
+        (session_id,),
+    )["n"]
+    return total, present, max(total - present, 0)
+
+
+# ---------------------------------------------------------------
+# Start and end a class
+# ---------------------------------------------------------------
+
+def start_session(offering_id: int, lecturer_id: str) -> dict:
+    """Create (or resume) an Active session. Raises SessionError if not allowed."""
+    auto_end_expired()  # clear out any class that already ran out of time
+    now = att.now_local().replace(microsecond=0)
+
+    # Work out which timetable slot to use (static data, no lock needed)
+    slot = find_slot(offering_id, now)
+    if slot is not None:
+        schedule_id = slot["schedule_id"]
+        end_dt = slot["end_dt"]
+    elif config.ALLOW_OFF_SCHEDULE:
+        any_slot = database.fetch_one(
+            "SELECT schedule_id FROM class_schedule WHERE offering_id = %s "
+            "ORDER BY day_of_week, start_time LIMIT 1",
+            (offering_id,),
+        )
+        if any_slot is None:
+            raise SessionError("This course has no timetable at all.")
+        schedule_id = any_slot["schedule_id"]
+        end_dt = min(
+            now + timedelta(minutes=OFF_SCHEDULE_MINUTES),
+            datetime.combine(now.date(), time(23, 59, 0)),
+        )
+    else:
+        raise SessionError(
+            "This course has no class scheduled for today, "
+            "or today's class has already finished."
+        )
+    if end_dt <= now:
+        raise SessionError("It is too late to start a class today.")
+
+    with database.get_db() as conn:
+        cur = conn.cursor(dictionary=True, buffered=True)
+        # The lock makes sure two clicks at the same moment cannot
+        # create two Active sessions.
+        cur.execute("SELECT GET_LOCK(%s, 5) AS got", (LOCK_NAME,))
+        if cur.fetchone()["got"] != 1:
+            cur.close()
+            raise SessionError("The system is busy. Please try again.")
+        try:
+            cur.execute(
+                "SELECT offering_id FROM course_offerings "
+                "WHERE offering_id = %s AND lecturer_id = %s",
+                (offering_id, lecturer_id),
+            )
+            if cur.fetchone() is None:
+                raise SessionError("This course is not assigned to you.")
+
+            cur.execute(
+                "SELECT c.course_name FROM class_sessions cs "
+                "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+                "JOIN courses c ON c.course_id = o.course_id "
+                "WHERE cs.status = 'Active' LIMIT 1"
+            )
+            busy = cur.fetchone()
+            if busy:
+                raise SessionError(
+                    f"A class is already active in this room "
+                    f"({busy['course_name']}). End it first."
+                )
+
+            # Was this same class already held today and then ended?
+            cur.execute(
+                "SELECT session_id, start_time FROM class_sessions "
+                "WHERE offering_id = %s AND schedule_id = %s AND class_date = %s "
+                "AND status = 'Ended' ORDER BY session_id DESC LIMIT 1",
+                (offering_id, schedule_id, now.date()),
+            )
+            previous = cur.fetchone()
+
+            if previous:
+                # Resume the same session: keep the Present records
+                session_id = previous["session_id"]
+                resume_end = end_dt  # in-schedule class: the timetable end time
+                if slot is None:
+                    # Test mode: keep the ORIGINAL 2-hour window if it is still open
+                    planned = min(
+                        datetime.combine(now.date(), att.to_time(previous["start_time"]))
+                        + timedelta(minutes=OFF_SCHEDULE_MINUTES),
+                        datetime.combine(now.date(), time(23, 59, 0)),
+                    )
+                    if planned > now:
+                        resume_end = planned
+                cur.execute(
+                    "UPDATE class_sessions SET status = 'Active', end_time = %s "
+                    "WHERE session_id = %s",
+                    (resume_end.time(), session_id),
+                )
+                cur.execute(
+                    "DELETE FROM attendance "
+                    "WHERE session_id = %s AND status = 'Absent' AND scan_time IS NULL",
+                    (session_id,),
+                )
+                reopened = True
+                end_dt = resume_end
+            else:
+                cur.execute(
+                    "INSERT INTO class_sessions "
+                    "(offering_id, schedule_id, class_date, start_time, end_time, status) "
+                    "VALUES (%s, %s, %s, %s, %s, 'Active')",
+                    (offering_id, schedule_id, now.date(), now.time(), end_dt.time()),
+                )
+                session_id = cur.lastrowid
+                reopened = False
+
+            conn.commit()  # commit BEFORE releasing the lock
+            logger.info(
+                "Session %s %s for offering %s",
+                session_id, "resumed" if reopened else "started", offering_id,
+            )
+            return {"session_id": session_id, "end_time": end_dt, "reopened": reopened}
+        finally:
+            try:
+                cur.execute("SELECT RELEASE_LOCK(%s)", (LOCK_NAME,))
+                cur.fetchall()
+            except Exception:
+                logger.warning("Could not release the session lock")
+            cur.close()
+
+
+def end_session(
+    session_id: int, lecturer_id: str | None = None, manual: bool = False
+) -> dict | None:
+    """
+    End a session and mark every student who did not scan as Absent.
+    Returns {"session_id", "offering_id", "absent": [...]} or None if the
+    session was not Active (for example, already ended).
+    """
+    now = att.now_local().replace(microsecond=0)
+    with database.get_db() as conn:
+        cur = conn.cursor(dictionary=True, buffered=True)
+        try:
+            cur.execute(
+                "SELECT cs.offering_id, cs.class_date, cs.end_time, cs.status, "
+                "       o.lecturer_id "
+                "FROM class_sessions cs "
+                "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+                "WHERE cs.session_id = %s FOR UPDATE OF cs",
+                (session_id,),
+            )
+            row = cur.fetchone()
+            if row is None or row["status"] != "Active":
+                return None
+            if lecturer_id is not None and row["lecturer_id"] != lecturer_id:
+                raise SessionError("You cannot end another lecturer's class.")
+
+            # Manual end earlier than planned: record the real end time
+            new_end = (
+                att.to_time(row["end_time"]) if row["end_time"] is not None else now.time()
+            )
+            if manual and row["class_date"] == now.date() and now.time() < new_end:
+                new_end = now.time()
+
+            cur.execute(
+                "UPDATE class_sessions SET status = 'Ended', end_time = %s "
+                "WHERE session_id = %s AND status = 'Active'",
+                (new_end, session_id),
+            )
+            # Students without a record become Absent
+            cur.execute(
+                "INSERT INTO attendance (session_id, student_id, scan_time, status) "
+                "SELECT %s, e.student_id, NULL, 'Absent' FROM enrollments e "
+                "WHERE e.offering_id = %s "
+                "AND NOT EXISTS (SELECT 1 FROM attendance a "
+                "                WHERE a.session_id = %s AND a.student_id = e.student_id)",
+                (session_id, row["offering_id"], session_id),
+            )
+            cur.execute(
+                "SELECT s.student_id, s.student_name FROM attendance a "
+                "JOIN students s ON s.student_id = a.student_id "
+                "WHERE a.session_id = %s AND a.status = 'Absent' "
+                "ORDER BY s.student_id",
+                (session_id,),
+            )
+            absent = cur.fetchall()
+            logger.info("Session %s ended, %s absent", session_id, len(absent))
+            result = {
+                "session_id": session_id,
+                "offering_id": row["offering_id"],
+                "absent": absent,
+            }
+        finally:
+            cur.close()
+
+    # The transaction is saved now. Send the Telegram messages (in the background).
+    telegram_service.notify_absent(result)
+    return result
+
+
+def mark_present_manual(session_id: int, student_id: str, lecturer_id: str) -> dict:
+    """
+    The lecturer marks one student as Present (forgot the card, broken reader, ...).
+    Works for Active AND Ended sessions of the lecturer's own courses.
+    The record is saved with method = 'manual' and the lecturer's id.
+    """
+    now = att.now_local().replace(microsecond=0)
+    with database.get_db() as conn:
+        cur = conn.cursor(dictionary=True, buffered=True)
+        try:
+            # Lock the session row, so this cannot clash with "End Class".
+            cur.execute(
+                "SELECT cs.offering_id, o.lecturer_id "
+                "FROM class_sessions cs "
+                "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+                "WHERE cs.session_id = %s FOR UPDATE OF cs",
+                (session_id,),
+            )
+            session = cur.fetchone()
+            if session is None or session["lecturer_id"] != lecturer_id:
+                raise SessionError("This class session is not one of your courses.")
+
+            cur.execute(
+                "SELECT s.student_name FROM enrollments e "
+                "JOIN students s ON s.student_id = e.student_id "
+                "WHERE e.offering_id = %s AND e.student_id = %s",
+                (session["offering_id"], student_id),
+            )
+            student = cur.fetchone()
+            if student is None:
+                raise SessionError("This student is not enrolled in the course.")
+
+            cur.execute(
+                "SELECT status FROM attendance "
+                "WHERE session_id = %s AND student_id = %s FOR UPDATE",
+                (session_id, student_id),
+            )
+            existing = cur.fetchone()
+            if existing is not None and existing["status"] == "Present":
+                raise SessionError("This student is already marked Present.")
+
+            if existing is not None:
+                cur.execute(
+                    "UPDATE attendance "
+                    "SET status = 'Present', scan_time = %s, method = 'manual', marked_by = %s "
+                    "WHERE session_id = %s AND student_id = %s",
+                    (now, lecturer_id, session_id, student_id),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO attendance "
+                    "(session_id, student_id, scan_time, status, method, marked_by) "
+                    "VALUES (%s, %s, %s, 'Present', 'manual', %s)",
+                    (session_id, student_id, now, lecturer_id),
+                )
+            logger.info(
+                "Manual Present: %s in session %s by %s", student_id, session_id, lecturer_id
+            )
+            return {"student_id": student_id, "student_name": student["student_name"]}
+        finally:
+            cur.close()
+
+
+def auto_end_expired() -> int:
+    """End every Active session whose end time has passed. Returns how many."""
+    now = att.now_local()
+    rows = database.fetch_all(
+        "SELECT session_id FROM class_sessions "
+        "WHERE status = 'Active' AND end_time IS NOT NULL "
+        "AND TIMESTAMP(class_date, end_time) <= %s",
+        (now,),
+    )
+    ended = 0
+    for row in rows:
+        if end_session(row["session_id"]) is not None:
+            ended += 1
+    return ended
+
+
+# ---------------------------------------------------------------
+# Card scan (used by backend.py, called by the ESP32)
+# ---------------------------------------------------------------
+
+def _reject(code: str, message: str) -> dict:
+    return {"ok": False, "code": code, "message": message}
+
+
+def process_scan(raw_uid: str) -> dict:
+    """Check a card UID and record attendance if everything is valid."""
+    uid = re.sub(r"[\s:\-]", "", raw_uid or "").upper()
+    if not _UID_PATTERN.match(uid):
+        return _reject("invalid_uid", "Invalid card data")
+
+    auto_end_expired()
+
+    session = database.fetch_one(
+        "SELECT session_id, offering_id FROM class_sessions "
+        "WHERE status = 'Active' ORDER BY session_id DESC LIMIT 1"
+    )
+    if session is None:
+        return _reject("no_active_class", "No active class")
+
+    student = database.fetch_one(
+        "SELECT student_id, student_name FROM students WHERE nfc_uid = %s", (uid,)
+    )
+    if student is None:
+        return _reject("unknown_card", "Card not registered")
+
+    enrolled = database.fetch_one(
+        "SELECT 1 AS ok FROM enrollments WHERE offering_id = %s AND student_id = %s",
+        (session["offering_id"], student["student_id"]),
+    )
+    if enrolled is None:
+        return _reject("not_enrolled", "Not enrolled in this class")
+
+    # Already Present (scanned, or marked by the lecturer)? Say so first,
+    # so a second tap never needs a new face check.
+    already = database.fetch_one(
+        "SELECT 1 AS ok FROM attendance "
+        "WHERE session_id = %s AND student_id = %s AND status = 'Present'",
+        (session["session_id"], student["student_id"]),
+    )
+    if already is not None:
+        return _reject("duplicate", "Already scanned")
+
+    # PIR: somebody must have been seen walking up to the reader.
+    if config.REQUIRE_PIR and not presence.has_recent_motion():
+        return _reject("no_motion", "No motion detected")
+
+    # Face: the face in front of the camera must belong to the card owner.
+    if config.REQUIRE_FACE:
+        state = presence.face_state(student["student_id"])
+        if state == "none":
+            return _reject("no_face", "Face not detected")
+        if state == "mismatch":
+            return _reject("face_mismatch", "Face does not match card")
+
+    scan_time = att.now_local().replace(microsecond=0)
+    # INSERT IGNORE + the Active check make this safe even if two scans
+    # (or a scan and "End Class") happen at the same moment.
+    rows, _ = database.execute(
+        "INSERT IGNORE INTO attendance (session_id, student_id, scan_time, status, method) "
+        "SELECT %s, %s, %s, 'Present', 'card_face' FROM class_sessions "
+        "WHERE session_id = %s AND status = 'Active'",
+        (session["session_id"], student["student_id"], scan_time, session["session_id"]),
+    )
+    if rows == 1:
+        presence.consume_face(student["student_id"])
+        logger.info("Present: %s (session %s)", student["student_id"], session["session_id"])
+        telegram_service.notify_present(session["session_id"], student["student_id"])
+        return {
+            "ok": True,
+            "code": "ok",
+            "message": "Attendance recorded",
+            "student_name": student["student_name"],
+        }
+
+    existing = database.fetch_one(
+        "SELECT status FROM attendance WHERE session_id = %s AND student_id = %s",
+        (session["session_id"], student["student_id"]),
+    )
+    if existing:
+        return _reject("duplicate", "Already scanned")
+    return _reject("no_active_class", "No active class")
+
+==================== C:\projek\services\telegram_bot.py ====================
+
+"""services/telegram_bot.py - The conversation with students and lecturers (English)."""
+
+import logging
+import time
+
+import config
+import database
+from services import absence_service
+from services import attendance_service as att
+from services import telegram_service as tg
+
+logger = logging.getLogger("nfcguard.bot")
+
+MAX_FAILS = 5
+FAIL_WINDOW = 900  # 15 minutes
+
+_state: dict = {}   # chat_id -> where the student is in /absent
+_fails: dict = {}   # chat_id -> times of wrong /link or /lecturer attempts
+
+BUTTON_COMMANDS = {
+    tg.BTN_STATUS: "/status",
+    tg.BTN_ABSENT: "/absent",
+    tg.BTN_HELP: "/help",
+    tg.BTN_PENDING: "/pending",
+}
+
+HELP = (
+    "ðŸ“– NFCGuard COMMANDS\n\n"
+    "ðŸ”— /link STUDENT_ID EMAIL - link your account\n"
+    "     example: /link B032610001 ali@example.com\n"
+    "ðŸ“Š /status - current attendance status\n"
+    "ðŸ“ /absent - submit an absence request\n"
+    "â†©ï¸ /cancel - cancel what you are doing\n"
+    "ðŸ”“ /unlink - remove the link\n"
+    "â„¹ï¸ /help - show this list\n\n"
+    "ðŸ‘¨â€ðŸ« Lecturers: /lecturer CODE (get the code from the dashboard)\n\n"
+    "You can also use the buttons below. ðŸ‘‡"
+)
+
+NOT_LINKED = (
+    "ðŸ”— Please link your account first:\n"
+    "/link STUDENT_ID EMAIL\n\n"
+    "Example: /link B032610001 ali@example.com"
+)
+
+
+# ---------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------
+
+def _linked_student(chat_id) -> dict | None:
+    return database.fetch_one(
+        "SELECT s.student_id, s.student_name FROM telegram_accounts t "
+        "JOIN students s ON s.student_id = t.student_id "
+        "WHERE t.telegram_chat_id = %s AND t.is_verified = 1",
+        (str(chat_id),),
+    )
+
+
+def _too_many_fails(chat_id) -> bool:
+    now = time.time()
+    recent = [t for t in _fails.get(chat_id, []) if now - t < FAIL_WINDOW]
+    _fails[chat_id] = recent
+    return len(recent) >= MAX_FAILS
+
+
+def _say(chat_id, text, markup=None) -> None:
+    tg.send_message(chat_id, text, markup)
+
+
+# ---------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------
+
+def _cmd_start(chat_id) -> None:
+    student = _linked_student(chat_id)
+    if student:
+        text = f"ðŸ‘‹ Welcome back, {student['student_name']}!\n\nChoose a button below. ðŸ‘‡"
+    elif tg.lecturer_chat_is_linked(chat_id):
+        _say(chat_id, "ðŸ‘‹ Welcome back, lecturer! You will receive new absence requests here. ðŸ“©",
+             tg.LECTURER_KEYBOARD)
+        return
+    else:
+        text = "ðŸ‘‹ Welcome to NFCGuard!\n\n" + NOT_LINKED + "\n\nðŸ‘¨â€ðŸ« Lecturers: /lecturer CODE"
+    _say(chat_id, text, tg.MENU_KEYBOARD)
+
+
+def _cmd_link(chat_id, args: list[str]) -> None:
+    if len(args) != 2:
+        _say(chat_id, "â„¹ï¸ Usage: /link STUDENT_ID EMAIL")
+        return
+    if _too_many_fails(chat_id):
+        _say(chat_id, "â›” Too many wrong attempts. Please try again in 15 minutes.")
+        return
+    if tg.lecturer_chat_is_linked(chat_id):
+        _say(chat_id, "âš ï¸ This Telegram account is linked to a lecturer. Send /unlink first.")
+        return
+
+    student_id, email = args[0].upper(), args[1].strip().lower()
+    student = database.fetch_one(
+        "SELECT student_id, student_name, email FROM students WHERE student_id = %s",
+        (student_id,),
+    )
+    if student is None or (student["email"] or "").lower() != email:
+        _fails.setdefault(chat_id, []).append(time.time())
+        _say(chat_id, "âŒ The student ID and email do not match our records.")
+        return
+
+    mine = _linked_student(chat_id)
+    if mine and mine["student_id"] != student_id:
+        _say(chat_id, "âš ï¸ This Telegram account is linked to another student. Send /unlink first.")
+        return
+    other = database.fetch_one(
+        "SELECT telegram_chat_id FROM telegram_accounts "
+        "WHERE student_id = %s AND is_verified = 1 AND telegram_chat_id <> %s",
+        (student_id, str(chat_id)),
+    )
+    if other:
+        _say(chat_id, "âš ï¸ This student ID is already linked to another Telegram account. Please contact your lecturer.")
+        return
+
+    now = att.now_local().replace(microsecond=0)
+    database.execute(
+        "INSERT INTO telegram_accounts (student_id, telegram_chat_id, is_verified, linked_at) "
+        "VALUES (%s, %s, 1, %s) "
+        "ON DUPLICATE KEY UPDATE telegram_chat_id = %s, is_verified = 1, linked_at = %s",
+        (student_id, str(chat_id), now, str(chat_id), now),
+    )
+    _say(
+        chat_id,
+        f"âœ… Account linked!\n\nHi {student['student_name']} ðŸ‘‹\n"
+        "You will receive class reminders and attendance notifications here.",
+        tg.MENU_KEYBOARD,
+    )
+
+
+def _cmd_lecturer(chat_id, args: list[str]) -> None:
+    if len(args) != 1:
+        _say(chat_id, "â„¹ï¸ Usage: /lecturer CODE\nGenerate the code on the dashboard (Absence Requests page).")
+        return
+    if _too_many_fails(chat_id):
+        _say(chat_id, "â›” Too many wrong attempts. Please try again in 15 minutes.")
+        return
+    if _linked_student(chat_id):
+        _say(chat_id, "âš ï¸ This Telegram account is linked to a student. Send /unlink first.")
+        return
+
+    name = tg.redeem_link_code(chat_id, args[0].strip())
+    if name is None:
+        _fails.setdefault(chat_id, []).append(time.time())
+        _say(chat_id, "âŒ The code is wrong or has expired. Generate a new one on the dashboard.")
+        return
+    _say(
+        chat_id,
+        f"âœ… Lecturer account linked!\n\nHello {name} ðŸ‘‹\n"
+        "You will be notified here when a student submits an absence request. ðŸ“©",
+    )
+
+
+def _cmd_unlink(chat_id) -> None:
+    database.execute(
+        "UPDATE telegram_accounts SET telegram_chat_id = NULL, is_verified = 0 "
+        "WHERE telegram_chat_id = %s",
+        (str(chat_id),),
+    )
+    tg.unlink_lecturer_chat(chat_id)
+    _state.pop(chat_id, None)
+    _say(chat_id, "ðŸ”“ Your account has been unlinked.")
+
+
+def _cmd_status(chat_id) -> None:
+    student = _linked_student(chat_id)
+    if student is None:
+        _say(chat_id, NOT_LINKED)
+        return
+    sid = student["student_id"]
+
+    parts = []
+    active = database.fetch_all(
+        "SELECT cs.start_time, cs.end_time, c.course_id, c.course_name, "
+        "       a.status, a.scan_time "
+        "FROM class_sessions cs "
+        "JOIN enrollments e ON e.offering_id = cs.offering_id AND e.student_id = %s "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "LEFT JOIN attendance a ON a.session_id = cs.session_id AND a.student_id = %s "
+        "WHERE cs.status = 'Active'",
+        (sid, sid),
+    )
+    if active:
+        for a in active:
+            block = (
+                "ðŸŸ¢ ACTIVE CLASS\n\n"
+                f"ðŸ“š Course: {a['course_id']} {a['course_name']}\n"
+                f"â° Time: {tg.fmt_time(a['start_time'])} - {tg.fmt_time(a['end_time'])}\n\n"
+            )
+            if a["status"] == "Present":
+                scan = a["scan_time"].strftime("%I:%M %p") if a["scan_time"] else "-"
+                block += f"Your attendance: PRESENT âœ…\nScan time: {scan}"
+            else:
+                block += "Your attendance: NOT SCANNED YET â³\nPlease scan your NFC card now. ðŸ’³"
+            parts.append(block)
+    else:
+        parts.append("âšª No class is in progress right now.")
+
+    courses = database.fetch_all(
+        "SELECT o.offering_id, o.section, c.course_id, c.course_name "
+        "FROM enrollments e "
+        "JOIN course_offerings o ON o.offering_id = e.offering_id "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "WHERE e.student_id = %s ORDER BY c.course_id",
+        (sid,),
+    )
+    lines = ["ðŸ“Š ATTENDANCE RATE"]
+    for c in courses:
+        present, absent, percent = tg.attendance_stats(sid, c["offering_id"])
+        if percent is None:
+            lines.append(f"â€¢ {c['course_name']} ({c['section']}): no classes yet")
+        else:
+            icon = "âš ï¸" if percent < tg.WARNING_THRESHOLD else "âœ…"
+            lines.append(
+                f"{icon} {c['course_name']} ({c['section']}): {percent}% "
+                f"({present} present, {absent} absent)"
+            )
+    parts.append("\n".join(lines))
+    _say(chat_id, "\n\n".join(parts), tg.MENU_KEYBOARD)
+
+
+def _cmd_absent(chat_id) -> None:
+    student = _linked_student(chat_id)
+    if student is None:
+        _say(chat_id, NOT_LINKED)
+        return
+
+    rows = database.fetch_all(
+        "SELECT cs.session_id, cs.class_date, c.course_id, c.course_name "
+        "FROM attendance a "
+        "JOIN class_sessions cs ON cs.session_id = a.session_id "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "WHERE a.student_id = %s AND a.status = 'Absent' AND cs.status = 'Ended' "
+        "AND NOT EXISTS (SELECT 1 FROM absence_requests r "
+        "                WHERE r.session_id = cs.session_id AND r.student_id = a.student_id) "
+        "ORDER BY cs.class_date DESC LIMIT 10",
+        (student["student_id"],),
+    )
+    if not rows:
+        _say(chat_id, "ðŸŽ‰ You have no absent classes that need a request.")
+        return
+
+    _state[chat_id] = {"step": "choose", "options": rows}
+    buttons = [
+        [{
+            "text": f"{r['course_id']} - {tg.fmt_date(r['class_date'])}",
+            "callback_data": f"pick:{r['session_id']}",
+        }]
+        for r in rows
+    ]
+    _say(
+        chat_id,
+        "ðŸ“ ABSENCE REQUEST\n\nTap the class you are requesting for, "
+        "or reply with its number.\n\n"
+        + "\n".join(
+            f"{i}) {r['course_id']} {r['course_name']} - {tg.fmt_date(r['class_date'])}"
+            for i, r in enumerate(rows, start=1)
+        )
+        + "\n\n/cancel to stop.",
+        {"inline_keyboard": buttons},
+    )
+
+
+# ---------------------------------------------------------------
+# Absence request conversation
+# ---------------------------------------------------------------
+
+def _submit(chat_id, student_id: str, state: dict, document_name: str | None) -> None:
+    try:
+        request_id = absence_service.create_request(
+            student_id, state["session_id"], state["reason"], document_name
+        )
+    except absence_service.AbsenceError as err:
+        if document_name:
+            (config.UPLOAD_DIR / document_name).unlink(missing_ok=True)
+        _state.pop(chat_id, None)
+        _say(chat_id, f"âŒ Request not saved: {err}")
+        return
+    _state.pop(chat_id, None)
+    _say(
+        chat_id,
+        f"âœ… Request #{request_id} submitted!\n\n"
+        "Your lecturer will review it and you will be notified here. ðŸ””",
+    )
+
+
+def _choose(chat_id, state: dict, index: int) -> None:
+    state["session_id"] = state["options"][index]["session_id"]
+    state["step"] = "reason"
+    _say(chat_id, "âœï¸ Please type your reason for being absent.")
+
+
+def _handle_step(chat_id, student: dict, message: dict) -> None:
+    state = _state[chat_id]
+    text = (message.get("text") or "").strip()
+    document = message.get("document")
+
+    if state["step"] == "choose":
+        if text.isdigit() and 1 <= int(text) <= len(state["options"]):
+            _choose(chat_id, state, int(text) - 1)
+        else:
+            _say(chat_id, "â„¹ï¸ Tap a button or reply with a number from the list, or /cancel.")
+
+    elif state["step"] == "reason":
+        if not text:
+            _say(chat_id, "â„¹ï¸ Please type your reason as text.")
+        elif not (absence_service.MIN_REASON <= len(text) <= absence_service.MAX_REASON):
+            _say(
+                chat_id,
+                f"â„¹ï¸ The reason must be {absence_service.MIN_REASON} to "
+                f"{absence_service.MAX_REASON} characters. Please try again.",
+            )
+        else:
+            state["reason"] = text
+            state["step"] = "pdf"
+            _say(chat_id, "ðŸ“Ž Send a supporting document as a PDF file, or send /skip to continue without one.")
+
+    elif state["step"] == "pdf":
+        if text.lower().split("@")[0] == "/skip":
+            _submit(chat_id, student["student_id"], state, None)
+            return
+        if not document:
+            _say(chat_id, "â„¹ï¸ Please send a PDF file, or /skip.")
+            return
+        max_bytes = config.MAX_PDF_MB * 1024 * 1024
+        name = (document.get("file_name") or "").lower()
+        if document.get("file_size", 0) > max_bytes:
+            _say(chat_id, f"âš ï¸ The file is too large (maximum {config.MAX_PDF_MB} MB).")
+            return
+        if not name.endswith(".pdf"):
+            _say(chat_id, "âš ï¸ Only PDF files are accepted.")
+            return
+        data = tg.download_file(document["file_id"], max_bytes)
+        try:
+            saved = absence_service.save_pdf(data or b"")
+        except absence_service.AbsenceError as err:
+            _say(chat_id, f"âš ï¸ {err} Send another PDF or /skip.")
+            return
+        _submit(chat_id, student["student_id"], state, saved)
+
+
+# ---------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------
+
+def process_callback(callback: dict) -> None:
+    message = callback.get("message") or {}
+    if message.get("chat", {}).get("type") != "private":
+        return
+    chat_id = message["chat"]["id"]
+    tg.answer_callback(callback["id"])
+    data = callback.get("data") or ""
+
+    if data == "absent":
+        _cmd_absent(chat_id)
+    elif data.startswith("pick:"):
+        state = _state.get(chat_id)
+        wanted = data[5:]
+        if not state or state["step"] != "choose" or not wanted.isdigit():
+            _say(chat_id, "â„¹ï¸ That choice has expired. Send /absent again.")
+            return
+        for index, option in enumerate(state["options"]):
+            if option["session_id"] == int(wanted):
+                _choose(chat_id, state, index)
+                return
+        _say(chat_id, "â„¹ï¸ Invalid choice. Send /absent again.")
+
+
+def process_update(update: dict) -> None:
+    if "callback_query" in update:
+        process_callback(update["callback_query"])
+        return
+
+    message = update.get("message")
+    if not message or message.get("chat", {}).get("type") != "private":
+        return  # ignore groups and other update types
+    chat_id = message["chat"]["id"]
+    text = (message.get("text") or "").strip()
+
+    if text in BUTTON_COMMANDS:          # a menu button was pressed
+        _state.pop(chat_id, None)
+        text = BUTTON_COMMANDS[text]
+
+    if text.startswith("/"):
+        parts = text.split()
+        command = parts[0].split("@")[0].lower()
+        args = parts[1:]
+        if command == "/start":
+            _cmd_start(chat_id)
+        elif command == "/help":
+            _say(chat_id, HELP, tg.MENU_KEYBOARD)
+        elif command == "/link":
+            _cmd_link(chat_id, args)
+        elif command == "/lecturer":
+            _cmd_lecturer(chat_id, args)
+        elif command == "/unlink":
+            _cmd_unlink(chat_id)
+        elif command == "/status":
+            _cmd_status(chat_id)
+        elif command == "/absent":
+            _cmd_absent(chat_id)
+        elif command == "/pending":
+            _cmd_pending(chat_id)
+        elif command == "/cancel":
+            _state.pop(chat_id, None)
+            _say(chat_id, "â†©ï¸ Cancelled.")
+        elif command == "/skip" and chat_id in _state:
+            student = _linked_student(chat_id)
+            if student:
+                _handle_step(chat_id, student, message)
+        else:
+            _say(chat_id, "â“ Unknown command. Send /help.")
+        return
+
+    if chat_id in _state:
+        student = _linked_student(chat_id)
+        if student is None:
+            _state.pop(chat_id, None)
+            return
+        _handle_step(chat_id, student, message)
+    else:
+        _say(chat_id, "â„¹ï¸ Send /help to see what I can do.", tg.MENU_KEYBOARD)
+
+
+def run() -> None:
+    """Poll Telegram forever (called in a thread by backend.py)."""
+    me = tg.get_me()
+    if me is None:
+        logger.error("Telegram bot could not start. Check TELEGRAM_BOT_TOKEN and the internet connection.")
+        return
+    tg.set_commands()
+    logger.info("Telegram bot running as @%s", me.get("username"))
+
+    offset = None
+    while True:
+        updates = tg.get_updates(offset)
+        if updates is None:
+            time.sleep(5)
+            continue
+        for update in updates:
+            offset = update["update_id"] + 1
+            try:
+                process_update(update)
+            except Exception:
+                logger.exception("Bot error while handling an update")
+
+def _cmd_pending(chat_id) -> None:
+    lecturer_id = tg.lecturer_id_of_chat(chat_id)
+    if lecturer_id is None:
+        _say(chat_id, "â„¹ï¸ This command is for linked lecturers. Use /lecturer CODE.")
+        return
+    rows = database.fetch_all(
+        "SELECT c.course_id, c.course_name, COUNT(*) AS n "
+        "FROM absence_requests r "
+        "JOIN class_sessions cs ON cs.session_id = r.session_id "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "WHERE o.lecturer_id = %s AND r.status = 'Pending' "
+        "GROUP BY c.course_id, c.course_name",
+        (lecturer_id,),
+    )
+    if not rows:
+        _say(chat_id, "ðŸŽ‰ No pending absence requests.", tg.LECTURER_KEYBOARD)
+        return
+    lines = [f"â€¢ {r['course_id']} {r['course_name']}: {r['n']}" for r in rows]
+    _say(chat_id, "ðŸ“© PENDING REQUESTS\n\n" + "\n".join(lines)
+         + "\n\nReview them on the dashboard > Absence Requests.", tg.LECTURER_KEYBOARD)
+
+==================== C:\projek\services\telegram_service.py ====================
+
+"""services/telegram_service.py - Telegram Bot API, buttons and notifications."""
+
+import logging
+import math
+import secrets
+import threading
+from datetime import datetime, timedelta
+
+import requests
+
+import config
+import database
+from services import attendance_service as att
+
+logger = logging.getLogger("nfcguard.telegram")
+
+_BASE = "https://api.telegram.org"
+
+WARNING_THRESHOLD = 80    # percent
+REMINDER_MINUTES = 15
+CODE_MINUTES = 10
+
+BTN_STATUS = "ðŸ“Š My Attendance"
+BTN_ABSENT = "ðŸ“ Absence Request"
+BTN_HELP = "â„¹ï¸ Help"
+
+MENU_KEYBOARD = {
+    "keyboard": [[{"text": BTN_STATUS}, {"text": BTN_ABSENT}], [{"text": BTN_HELP}]],
+    "resize_keyboard": True,
+}
+
+BTN_PENDING = "ðŸ“© Pending Requests"
+
+LECTURER_KEYBOARD = {
+    "keyboard": [[{"text": BTN_PENDING}], [{"text": BTN_HELP}]],
+    "resize_keyboard": True,
+}
+
+
+def lecturer_id_of_chat(chat_id) -> str | None:
+    row = database.fetch_one(
+        "SELECT lecturer_id FROM lecturer_telegram WHERE telegram_chat_id = %s",
+        (str(chat_id),),
+    )
+    return row["lecturer_id"] if row else None
+
+ABSENT_MARKUP = {
+    "inline_keyboard": [[{"text": "ðŸ“ Submit Absence Request", "callback_data": "absent"}]]
+}
+
+COMMANDS = [
+    {"command": "status", "description": "Current attendance status"},
+    {"command": "absent", "description": "Submit an absence request"},
+    {"command": "link", "description": "Link your student account"},
+    {"command": "lecturer", "description": "Link a lecturer account (code)"},
+    {"command": "unlink", "description": "Remove the link"},
+    {"command": "cancel", "description": "Cancel what you are doing"},
+    {"command": "help", "description": "List of commands"},
+]
+
+
+def is_configured() -> bool:
+    return bool(config.TELEGRAM_BOT_TOKEN)
+
+
+def fmt_time(value) -> str:
+    return att.to_time(value).strftime("%I:%M %p")
+
+
+def fmt_date(value) -> str:
+    return value.strftime("%d %b %Y")
+
+
+# ---------------------------------------------------------------
+# Bot API
+# ---------------------------------------------------------------
+
+def _call(method: str, payload: dict | None = None, timeout: int = 15):
+    """Call one Bot API method. Returns the result, or None on any failure.
+
+    Errors are logged WITHOUT the URL, because the URL contains the bot token.
+    """
+    url = f"{_BASE}/bot{config.TELEGRAM_BOT_TOKEN}/{method}"
+    try:
+        response = requests.post(url, json=payload or {}, timeout=timeout)
+        data = response.json()
+    except (requests.RequestException, ValueError) as err:
+        logger.warning("Telegram %s failed: %s", method, type(err).__name__)
+        return None
+    if not data.get("ok"):
+        logger.warning("Telegram %s refused: %s", method, data.get("description"))
+        return None
+    return data.get("result")
+
+
+def get_me() -> dict | None:
+    return _call("getMe")
+
+
+def set_commands() -> None:
+    _call("setMyCommands", {"commands": COMMANDS})
+
+
+def send_message(chat_id, text: str, reply_markup: dict | None = None) -> bool:
+    """Plain text only, so nothing a student types is interpreted as formatting."""
+    payload = {"chat_id": chat_id, "text": text[:4000]}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return _call("sendMessage", payload) is not None
+
+
+def answer_callback(callback_id: str) -> None:
+    _call("answerCallbackQuery", {"callback_query_id": callback_id})
+
+
+def get_updates(offset: int | None) -> list | None:
+    payload = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
+    if offset is not None:
+        payload["offset"] = offset
+    return _call("getUpdates", payload, timeout=35)
+
+
+def download_file(file_id: str, max_bytes: int) -> bytes | None:
+    info = _call("getFile", {"file_id": file_id})
+    if not info or not info.get("file_path"):
+        return None
+    url = f"{_BASE}/file/bot{config.TELEGRAM_BOT_TOKEN}/{info['file_path']}"
+    try:
+        response = requests.get(url, timeout=30)
+    except requests.RequestException as err:
+        logger.warning("Telegram file download failed: %s", type(err).__name__)
+        return None
+    if response.status_code != 200 or len(response.content) > max_bytes:
+        return None
+    return response.content
+
+
+# ---------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------
+
+def _chat_ids(student_ids: list[str]) -> dict:
+    """student_id -> chat id, only for verified accounts."""
+    if not student_ids:
+        return {}
+    marks = ",".join(["%s"] * len(student_ids))  # only placeholders, never user text
+    rows = database.fetch_all(
+        "SELECT student_id, telegram_chat_id FROM telegram_accounts "
+        "WHERE is_verified = 1 AND telegram_chat_id IS NOT NULL "
+        f"AND student_id IN ({marks})",
+        tuple(student_ids),
+    )
+    return {r["student_id"]: r["telegram_chat_id"] for r in rows}
+
+
+def attendance_stats(student_id: str, offering_id: int) -> tuple[int, int, int | None]:
+    """(present, absent, percent) over ENDED sessions. Excused absences are left out."""
+    row = database.fetch_one(
+        "SELECT COALESCE(SUM(a.status = 'Present'), 0) AS present, "
+        "       COALESCE(SUM(a.status = 'Absent' AND r.request_id IS NULL), 0) AS absent "
+        "FROM class_sessions cs "
+        "JOIN attendance a ON a.session_id = cs.session_id "
+        "LEFT JOIN absence_requests r "
+        "       ON r.session_id = cs.session_id AND r.student_id = a.student_id "
+        "      AND r.status = 'Accepted' "
+        "WHERE cs.offering_id = %s AND cs.status = 'Ended' AND a.student_id = %s",
+        (offering_id, student_id),
+    )
+    present, absent = int(row["present"]), int(row["absent"])
+    counted = present + absent
+    percent = round(present / counted * 100) if counted else None
+    return present, absent, percent
+
+
+def _send_once(kind: str, ref: str, student_id: str, chat_id, text: str,
+               markup: dict | None = None) -> None:
+    """Send a message only if this (kind, ref, student) was never sent before."""
+    now = att.now_local().replace(microsecond=0)
+    rows, _ = database.execute(
+        "INSERT IGNORE INTO telegram_notifications "
+        "(notif_type, ref_id, student_id, sent_at) VALUES (%s, %s, %s, %s)",
+        (kind, ref, student_id, now),
+    )
+    if rows != 1:
+        return  # already sent
+    if not send_message(chat_id, text, markup):
+        database.execute(
+            "DELETE FROM telegram_notifications "
+            "WHERE notif_type = %s AND ref_id = %s AND student_id = %s",
+            (kind, ref, student_id),
+        )
+
+
+def _in_background(func, *args) -> None:
+    threading.Thread(target=func, args=args, daemon=True).start()
+
+
+# ---------------------------------------------------------------
+# Lecturer linking (6-digit code made on the dashboard)
+# ---------------------------------------------------------------
+
+def lecturer_chat_id(lecturer_id: str) -> str | None:
+    row = database.fetch_one(
+        "SELECT telegram_chat_id FROM lecturer_telegram WHERE lecturer_id = %s",
+        (lecturer_id,),
+    )
+    return row["telegram_chat_id"] if row else None
+
+
+def lecturer_chat_is_linked(chat_id) -> bool:
+    return database.fetch_one(
+        "SELECT 1 AS ok FROM lecturer_telegram WHERE telegram_chat_id = %s",
+        (str(chat_id),),
+    ) is not None
+
+
+def create_link_code(lecturer_id: str) -> str:
+    """Make a new 6-digit code that works for 10 minutes."""
+    code = f"{secrets.randbelow(10**6):06d}"
+    expires = att.now_local().replace(microsecond=0) + timedelta(minutes=CODE_MINUTES)
+    database.execute(
+        "INSERT INTO lecturer_link_codes (lecturer_id, code, expires_at) "
+        "VALUES (%s, %s, %s) "
+        "ON DUPLICATE KEY UPDATE code = %s, expires_at = %s",
+        (lecturer_id, code, expires, code, expires),
+    )
+    return code
+
+
+def redeem_link_code(chat_id, code: str) -> str | None:
+    """Link this chat to the lecturer who owns the code. Returns the lecturer's name."""
+    now = att.now_local().replace(microsecond=0)
+    row = database.fetch_one(
+        "SELECT k.lecturer_id, l.lecturer_name FROM lecturer_link_codes k "
+        "JOIN lecturers l ON l.lecturer_id = k.lecturer_id "
+        "WHERE k.code = %s AND k.expires_at > %s",
+        (code, now),
+    )
+    if row is None:
+        return None
+    database.execute(
+        "INSERT INTO lecturer_telegram (lecturer_id, telegram_chat_id, linked_at) "
+        "VALUES (%s, %s, %s) "
+        "ON DUPLICATE KEY UPDATE telegram_chat_id = %s, linked_at = %s",
+        (row["lecturer_id"], str(chat_id), now, str(chat_id), now),
+    )
+    database.execute(
+        "DELETE FROM lecturer_link_codes WHERE lecturer_id = %s", (row["lecturer_id"],)
+    )
+    return row["lecturer_name"]
+
+
+def unlink_lecturer_chat(chat_id) -> None:
+    database.execute(
+        "DELETE FROM lecturer_telegram WHERE telegram_chat_id = %s", (str(chat_id),)
+    )
+
+
+def unlink_lecturer(lecturer_id: str) -> None:
+    database.execute(
+        "DELETE FROM lecturer_telegram WHERE lecturer_id = %s", (lecturer_id,)
+    )
+
+
+# ---------------------------------------------------------------
+# Notifications
+# ---------------------------------------------------------------
+
+def _send_absent(result: dict) -> None:
+    try:
+        info = database.fetch_one(
+            "SELECT cs.class_date, cs.start_time, cs.end_time, "
+            "       c.course_id, c.course_name "
+            "FROM class_sessions cs "
+            "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+            "JOIN courses c ON c.course_id = o.course_id "
+            "WHERE cs.session_id = %s",
+            (result["session_id"],),
+        )
+        if info is None:
+            return
+        chats = _chat_ids([a["student_id"] for a in result["absent"]])
+        ref = str(result["session_id"])
+
+        for student_id, chat_id in chats.items():
+            text = (
+                "âŒ YOU WERE MARKED ABSENT\n\n"
+                f"ðŸ“š Course: {info['course_id']} {info['course_name']}\n"
+                f"ðŸ“… Date: {fmt_date(info['class_date'])}\n"
+                f"â° Time: {fmt_time(info['start_time'])} - {fmt_time(info['end_time'])}\n\n"
+                "Have a valid reason? Tap the button below to submit an absence request."
+            )
+            _send_once("absent", ref, student_id, chat_id, text, ABSENT_MARKUP)
+
+            present, absent, percent = attendance_stats(student_id, result["offering_id"])
+            if percent is not None and percent < WARNING_THRESHOLD:
+                warn = (
+                    "âš ï¸ ATTENDANCE ALERT\n\n"
+                    f"Your attendance for {info['course_name']} is currently {percent}% "
+                    f"({present} present, {absent} absent).\n\n"
+                    "Please keep an eye on your attendance. ðŸ“Œ"
+                )
+                _send_once("warn", ref, student_id, chat_id, warn)
+    except Exception:
+        logger.exception("Absent notification failed")
+
+
+def _send_review(result: dict) -> None:
+    try:
+        chat_id = _chat_ids([result["student_id"]]).get(result["student_id"])
+        if chat_id is None:
+            return
+        reviewer = database.fetch_one(
+            "SELECT l.lecturer_name FROM absence_requests r "
+            "JOIN lecturers l ON l.lecturer_id = r.reviewed_by "
+            "WHERE r.request_id = %s",
+            (result["request_id"],),
+        )
+        name = reviewer["lecturer_name"] if reviewer else "your lecturer"
+        if result["decision"] == "Accepted":
+            title, end = "âœ… REQUEST ACCEPTED", "Your absence has been excused by your lecturer. ðŸ‘"
+        else:
+            title, end = "âŒ REQUEST REJECTED", "Please contact your lecturer if you have questions. ðŸ’¬"
+        send_message(
+            chat_id,
+            f"{title}\n\n"
+            f"ðŸ“š Course: {result['course_name']}\n"
+            f"ðŸ“… Class date: {fmt_date(result['class_date'])}\n"
+            f"ðŸ‘¨â€ðŸ« Reviewed by: {name}\n\n{end}",
+        )
+    except Exception:
+        logger.exception("Review notification failed")
+
+
+def _send_new_request(request_id: int) -> None:
+    """Tell the lecturer that a student submitted a request."""
+    try:
+        row = database.fetch_one(
+            "SELECT r.reason, r.document_path, s.student_id, s.student_name, "
+            "       cs.class_date, c.course_id, c.course_name, o.lecturer_id "
+            "FROM absence_requests r "
+            "JOIN students s ON s.student_id = r.student_id "
+            "JOIN class_sessions cs ON cs.session_id = r.session_id "
+            "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+            "JOIN courses c ON c.course_id = o.course_id "
+            "WHERE r.request_id = %s",
+            (request_id,),
+        )
+        if row is None:
+            return
+        chat_id = lecturer_chat_id(row["lecturer_id"])
+        if chat_id is None:
+            return
+        reason = row["reason"] if len(row["reason"]) <= 200 else row["reason"][:200] + "..."
+        send_message(
+            chat_id,
+            "ðŸ“© NEW ABSENCE REQUEST\n\n"
+            f"ðŸ‘¤ Student: {row['student_name']} ({row['student_id']})\n"
+            f"ðŸ“š Course: {row['course_id']} {row['course_name']}\n"
+            f"ðŸ“… Class date: {fmt_date(row['class_date'])}\n"
+            f"ðŸ“Ž Document: {'Yes' if row['document_path'] else 'No'}\n\n"
+            f"ðŸ’¬ Reason: {reason}\n\n"
+            "Open the NFCGuard dashboard > Absence Requests to review it.",
+        )
+    except Exception:
+        logger.exception("Lecturer notification failed")
+
+
+def _send_present_fix(session_id: int, student_id: str) -> None:
+    """If a student was told 'absent' and then scanned, tell them they are Present now."""
+    try:
+        was_told = database.fetch_one(
+            "SELECT 1 AS ok FROM telegram_notifications "
+            "WHERE notif_type = 'absent' AND ref_id = %s AND student_id = %s",
+            (str(session_id), student_id),
+        )
+        if was_told is None:
+            return
+        chat_id = _chat_ids([student_id]).get(student_id)
+        if chat_id is None:
+            return
+        _send_once(
+            "fix", str(session_id), student_id, chat_id,
+            "âœ… ATTENDANCE CORRECTION\n\n"
+            "You scanned your card after the class was resumed.\n"
+            "Your status is now: PRESENT âœ…\n\n"
+            "Please ignore the earlier \"absent\" message.",
+        )
+    except Exception:
+        logger.exception("Correction notification failed")
+
+
+def notify_absent(result: dict) -> None:
+    if is_configured() and result["absent"]:
+        _in_background(_send_absent, result)
+
+
+def notify_review(result: dict) -> None:
+    if is_configured():
+        _in_background(_send_review, result)
+
+
+def notify_new_request(request_id: int) -> None:
+    if is_configured():
+        _in_background(_send_new_request, request_id)
+
+
+def notify_present(session_id: int, student_id: str) -> None:
+    if is_configured():
+        _in_background(_send_present_fix, session_id, student_id)
+
+
+# ---------------------------------------------------------------
+# Class reminders (called by backend.py every minute)
+# ---------------------------------------------------------------
+
+def send_class_reminders() -> None:
+    if not is_configured():
+        return
+    now = att.now_local()
+    slots = database.fetch_all(
+        "SELECT cs.schedule_id, cs.offering_id, cs.start_time, cs.room, "
+        "       c.course_id, c.course_name "
+        "FROM class_schedule cs "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "JOIN courses c ON c.course_id = o.course_id "
+        "WHERE cs.day_of_week = %s",
+        (now.isoweekday(),),
+    )
+    for slot in slots:
+        start = datetime.combine(now.date(), att.to_time(slot["start_time"]))
+        minutes = math.ceil((start - now).total_seconds() / 60)
+        if not 0 < minutes <= REMINDER_MINUTES:
+            continue
+
+        students = database.fetch_all(
+            "SELECT t.student_id, t.telegram_chat_id "
+            "FROM enrollments e "
+            "JOIN telegram_accounts t ON t.student_id = e.student_id "
+            "WHERE e.offering_id = %s AND t.is_verified = 1 "
+            "AND t.telegram_chat_id IS NOT NULL",
+            (slot["offering_id"],),
+        )
+        ref = f"{slot['schedule_id']}:{now.date()}"
+        text = (
+            "ðŸ”” CLASS REMINDER\n\n"
+            f"Your {slot['course_name']} class starts in {minutes} minutes.\n\n"
+            f"â° Time: {fmt_time(slot['start_time'])}\n"
+            f"ðŸ« Room: {slot['room']}\n\n"
+            "Don't forget your NFC card! ðŸ’³"
+        )
+        for s in students:
+            _send_once("remind", ref, s["student_id"], s["telegram_chat_id"], text)
+
+==================== C:\projek\services\__init__.py ====================
+
+
+==================== C:\projek\views\0_Dashboard.py ====================
+
+"""views/0_Dashboard.py - Dashboard (refreshes by itself every 3 seconds)."""
+
+import pandas as pd
+import streamlit as st
+
+import database
+from services import attendance_service as svc
+
+st.subheader("Dashboard")
+st.caption(f"Today: {svc.now_local().strftime('%A, %d %B %Y')}")
+
+# ---- Course selection (outside the auto-refresh part) ----
+try:
+    offerings = svc.get_offerings(st.session_state["lecturer_id"])
+except database.DatabaseError as err:
+    st.error(str(err))
+    st.stop()
+
+if not offerings:
+    st.warning("No courses are assigned to your account.")
+    st.stop()
+
+labels = {
+    o["offering_id"]: f"{o['course_id']} - {o['course_name']} "
+                      f"(Section {o['section']}, {o['semester']})"
+    for o in offerings
+}
+names = {o["offering_id"]: o["course_name"] for o in offerings}
+
+offering_id = st.selectbox("Course", options=list(labels), format_func=labels.get)
+
+
+# ---- Auto-refreshing part ----
+@st.fragment(run_every=3)
+def live_dashboard(offering_id: int, course_name: str) -> None:
+    try:
+        d = svc.get_dashboard_data(offering_id)
+    except database.DatabaseError as err:
+        st.error(str(err))
+        return
+
+    # Summary numbers
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total Students", d["total"])
+    c2.metric("Present", d["present"])
+    c3.metric("Absent", d["absent"])
+    c4.metric("Attendance Rate", f"{d['rate']}%")
+
+    # Active class status
+    st.markdown("#### Active Class Status")
+    session = d["session"]
+    with st.container(border=True):
+        if session is None:
+            st.info("No class session has been started for this course yet.")
+        else:
+            is_active = session["status"] == "Active"
+            if is_active:
+                st.success("â— ACTIVE - students can scan their cards now")
+            else:
+                st.warning("No active class. Showing the most recent session (Ended).")
+
+            start_dt, end_dt = svc.session_start_end(session)
+
+            st.markdown(
+                f"<div style='font-size:1.8rem; font-weight:700; color:#1B2A4A; "
+                f"line-height:1.3; margin-bottom:0.5rem;'>{course_name}</div>",
+                unsafe_allow_html=True,
+            )
+
+            r1b, r1c, r1d = st.columns(3)
+            r1b.metric("Class Date", session["class_date"].strftime("%d %b %Y"))
+            r1c.metric("Start Time", start_dt.strftime("%I:%M %p"))
+            r1d.metric("End Time", end_dt.strftime("%I:%M %p") if end_dt else "-")
+
+            r2a, r2b, r2c = st.columns(3)
+            r2a.metric(
+                "Remaining Time",
+                svc.format_remaining(end_dt, d["now"]) if is_active else "-",
+            )
+            r2b.metric("Students Present", d["present"])
+            r2c.metric("Students Not Scanned", d["not_scanned"])
+
+    # Recent attendance
+    st.markdown("#### Recent Attendance")
+    if d["recent"]:
+        df = pd.DataFrame(d["recent"])
+        df["scan_time"] = pd.to_datetime(df["scan_time"]).dt.strftime("%H:%M:%S")
+        df = df.rename(columns={
+            "student_id": "Student ID",
+            "student_name": "Student Name",
+            "scan_time": "Scan Time",
+        })
+        st.dataframe(df, hide_index=True)
+    else:
+        st.caption("No scans yet.")
+
+    st.caption(f"Updates automatically every 3 seconds. Last update: "
+               f"{d['now'].strftime('%H:%M:%S')}")
+
+
+live_dashboard(offering_id, names[offering_id])
+
+==================== C:\projek\views\1_Attendance.py ====================
+
+"""views/1_Attendance.py - Attendance records, search and student history."""
+
+import pandas as pd
+import streamlit as st
+from services import report_service
+
+import database
+from services import attendance_service as svc
+from services import session_service as ses
+
+METHOD_LABELS = {"card_face": "Card + Face", "manual": "Manual"}
+
+st.subheader("Attendance")
+
+# Message left behind by the previous click
+flash = st.session_state.pop("att_flash", None)
+if flash:
+    kind, text = flash
+    {"success": st.success, "error": st.error}[kind](text)
+
+# ---- Course filter ----
+try:
+    offerings = svc.get_offerings(st.session_state["lecturer_id"])
+except database.DatabaseError as err:
+    st.error(str(err))
+    st.stop()
+
+if not offerings:
+    st.warning("No courses are assigned to your account.")
+    st.stop()
+
+course_labels = {
+    o["offering_id"]: f"{o['course_id']} - {o['course_name']} "
+                      f"(Section {o['section']}, {o['semester']})"
+    for o in offerings
+}
+offering_id = st.selectbox(
+    "Course", options=list(course_labels), format_func=course_labels.get,
+    key="att_course",
+)
+
+tab_session, tab_student = st.tabs(["Session Attendance", "Student History"])
+
+# ===============================================================
+# TAB 1: attendance of one session
+# ===============================================================
+with tab_session:
+    try:
+        sessions = svc.get_sessions(offering_id)
+    except database.DatabaseError as err:
+        st.error(str(err))
+        st.stop()
+
+    if not sessions:
+        st.info("No class sessions for this course yet.")
+    else:
+        by_id = {s["session_id"]: s for s in sessions}
+        col_date, col_search = st.columns(2)
+        session_id = col_date.selectbox(
+            "Date / Session",
+            options=list(by_id),
+            format_func=lambda sid: svc.session_label(by_id[sid]),
+            key="att_session",
+        )
+        search = col_search.text_input(
+            "Search student (ID or name)", max_chars=50, key="att_search"
+        ).strip()
+
+        session = by_id[session_id]
+        rows = svc.get_session_attendance(
+            session_id, offering_id, session["status"]
+        )
+        df = pd.DataFrame(rows)
+
+        # Summary numbers (for the whole session, before searching)
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total Students", len(df))
+        m2.metric("Present", int((df["status"] == "Present").sum()))
+        m3.metric("Absent", int((df["status"] == "Absent").sum()))
+        m4.metric("With Permission", int((df["status"] == svc.EXCUSED).sum()))
+        m5.metric("Not Scanned", int((df["status"] == "Not Scanned").sum()))
+
+        # Search filter
+        if search:
+            keyword = search.lower()
+            match = (
+                df["student_id"].str.lower().str.contains(keyword, regex=False)
+                | df["student_name"].str.lower().str.contains(keyword, regex=False)
+            )
+            df = df[match]
+
+        table = pd.DataFrame({
+            "Student ID": df["student_id"],
+            "Student Name": df["student_name"],
+            "Scan Time": pd.to_datetime(df["scan_time"]).dt.strftime("%H:%M:%S").fillna("-"),
+            "Status": df["status"],
+            "Method": df["method"].map(METHOD_LABELS).fillna("-"),
+        })
+
+        if table.empty:
+            st.caption("No students match your search.")
+        else:
+            st.dataframe(table, hide_index=True, use_container_width=True)
+
+        # ---- Manual attendance by the lecturer ----
+        with st.expander("Mark a student Present manually (forgot card or reader problem)"):
+            not_present = [r for r in rows if r["status"] != "Present"]
+            if not not_present:
+                st.caption("Every student in this session is already Present.")
+            else:
+                options = {
+                    r["student_id"]: f"{r['student_id']} - {r['student_name']} ({r['status']})"
+                    for r in not_present
+                }
+                chosen_student = st.selectbox(
+                    "Student", options=list(options), format_func=options.get,
+                    key=f"att_manual_student_{session_id}",
+                )
+                st.caption(
+                    "The record is saved as Manual with your name, "
+                    "so it can be told apart from a card and face scan."
+                )
+                if st.button("Mark Present", type="primary", key=f"att_manual_btn_{session_id}"):
+                    try:
+                        done = ses.mark_present_manual(
+                            session_id, chosen_student, st.session_state["lecturer_id"]
+                        )
+                    except (ses.SessionError, database.DatabaseError) as err:
+                        st.session_state["att_flash"] = ("error", str(err))
+                    else:
+                        st.session_state["att_flash"] = (
+                            "success",
+                            f"{done['student_name']} ({done['student_id']}) marked Present manually.",
+                        )
+                    st.rerun()
+
+# ===============================================================
+# TAB 2: one student's history
+# ===============================================================
+with tab_student:
+    students = svc.get_enrolled_students(offering_id)
+    if not students:
+        st.info("No students are enrolled in this course.")
+    else:
+        names = {s["student_id"]: f"{s['student_id']} - {s['student_name']}" for s in students}
+
+        find = st.text_input(
+            "Search student (matric number or name)",
+            max_chars=50, key="att_student_search",
+        ).strip().lower()
+
+        matches = {
+            sid: label for sid, label in names.items()
+            if find in label.lower()
+        }
+        if not matches:
+            st.caption("No student matches your search.")
+            st.stop()
+
+        student_id = st.selectbox(
+            f"Student ({len(matches)} found)",
+            options=list(matches), format_func=matches.get,
+            key="att_student",
+        )
+
+        history = svc.get_student_history(offering_id, student_id)
+        if not history:
+            st.info("No class sessions for this course yet.")
+        else:
+            hdf = pd.DataFrame(history)
+
+            # Only finished results count. "Not Scanned" (class still running) is excluded.
+            present = int((hdf["status"] == "Present").sum())
+            absent = int((hdf["status"] == "Absent").sum())
+            excused = int((hdf["status"] == svc.EXCUSED).sum())
+            counted = present + absent          # excused sessions are not counted
+            percent = round(present / counted * 100, 1) if counted else 0.0
+
+            h1, h2, h3, h4 = st.columns(4)
+            h1.metric("Total Attendance", present)
+            h2.metric("Total Absence", absent)
+            h3.metric("With Permission", excused)
+            h4.metric("Attendance Percentage", f"{percent}%")
+
+            htable = pd.DataFrame({
+                "Class Date": pd.to_datetime(hdf["class_date"]).dt.strftime("%d %b %Y"),
+                "Time": hdf.apply(
+                    lambda r: f"{svc.to_time(r['start_time']).strftime('%I:%M %p')}",
+                    axis=1,
+                ),
+                "Scan Time": pd.to_datetime(hdf["scan_time"]).dt.strftime("%H:%M:%S").fillna("-"),
+                "Status": hdf["status"],
+            })
+            st.dataframe(htable, hide_index=True, use_container_width=True)
+
+
+            # ===============================================================
+# Export report
+# ===============================================================
+st.divider()
+st.markdown("#### Export Report")
+
+try:
+    course = report_service.get_course_info(offering_id)
+    summary_df = report_service.course_summary(offering_id)
+    exp_sessions = svc.get_sessions(offering_id)
+except database.DatabaseError as err:
+    st.error(str(err))
+    st.stop()
+
+scope_options = {"Course summary only": None}
+for s in exp_sessions:
+    scope_options[f"Session: {svc.session_label(s)}"] = s
+scope = st.selectbox("Report contents", list(scope_options), key="exp_scope")
+chosen = scope_options[scope]
+
+session_df = report_service.session_table(chosen, offering_id) if chosen else None
+
+stamp = svc.now_local().strftime("%Y%m%d")
+base_name = f"attendance_{course['course_id']}_S{course['section']}_{stamp}"
+
+b1, b2, _ = st.columns([1, 1, 3])
+b1.download_button(
+    "Download Excel",
+    report_service.build_excel(course, chosen, session_df, summary_df),
+    file_name=f"{base_name}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    key="exp_xlsx",
+)
+b2.download_button(
+    "Download PDF",
+    report_service.build_pdf(course, chosen, session_df, summary_df),
+    file_name=f"{base_name}.pdf",
+    mime="application/pdf",
+    key="exp_pdf",
+)
+
+==================== C:\projek\views\2_Absence_Requests.py ====================
+
+"""views/2_Absence_Requests.py - Review student absence requests."""
+
+import base64
+
+import streamlit as st
+from services import telegram_service as tg
+import database
+from services import absence_service as svc
+from services import attendance_service as att
+
+st.subheader("Absence Requests")
+
+lecturer_id = st.session_state["lecturer_id"]
+
+with st.expander("ðŸ”” Telegram notifications for new requests"):
+    try:
+        linked = tg.lecturer_chat_id(lecturer_id) is not None
+    except database.DatabaseError as err:
+        st.error(str(err))
+        linked = False
+
+    if linked:
+        st.success("Your Telegram is linked. You are notified when a student submits a request.")
+        if st.button("Unlink Telegram", key="ar_tg_unlink"):
+            tg.unlink_lecturer(lecturer_id)
+            st.rerun()
+    else:
+        st.write("1. Click the button to get a 6-digit code (valid for 10 minutes).")
+        st.write("2. Open the NFCGuard bot in Telegram and send: `/lecturer CODE`")
+        if st.button("Generate link code", key="ar_tg_code"):
+            st.session_state["ar_code"] = tg.create_link_code(lecturer_id)
+        if st.session_state.get("ar_code"):
+            st.code(st.session_state["ar_code"])
+
+# Message left behind by the previous click
+flash = st.session_state.pop("ar_flash", None)
+if flash:
+    kind, text = flash
+    {"success": st.success, "error": st.error}[kind](text)
+
+# ---- Filters ----
+try:
+    offerings = att.get_offerings(lecturer_id)
+except database.DatabaseError as err:
+    st.error(str(err))
+    st.stop()
+
+if not offerings:
+    st.warning("No courses are assigned to your account.")
+    st.stop()
+
+labels = {None: "All my courses"}
+labels.update({
+    o["offering_id"]: f"{o['course_id']} - {o['course_name']} "
+                      f"(Section {o['section']}, {o['semester']})"
+    for o in offerings
+})
+
+f1, f2 = st.columns([2, 1])
+offering_id = f1.selectbox(
+    "Course", options=list(labels), format_func=labels.get, key="ar_course"
+)
+status_choice = f2.selectbox(
+    "Status", ["Pending", "Accepted", "Rejected", "All"], key="ar_status"
+)
+
+try:
+    totals = svc.count_by_status(lecturer_id)
+    requests_list = svc.get_requests(
+        lecturer_id,
+        offering_id,
+        None if status_choice == "All" else status_choice,
+    )
+except database.DatabaseError as err:
+    st.error(str(err))
+    st.stop()
+
+m1, m2, m3 = st.columns(3)
+m1.metric("Pending", totals["Pending"])
+m2.metric("Accepted", totals["Accepted"])
+m3.metric("Rejected", totals["Rejected"])
+
+
+# ---- Helpers ----
+def _review(request_id: int, decision: str) -> None:
+    try:
+        svc.review_request(request_id, lecturer_id, decision)
+    except (svc.AbsenceError, database.DatabaseError) as err:
+        st.session_state["ar_flash"] = ("error", str(err))
+    else:
+        st.session_state["ar_flash"] = (
+            "success",
+            f"Request {decision.lower()}. A Telegram notification is sent "
+            f"if the student has linked their account.",
+        )
+    st.rerun()
+
+
+def _show_pdf(request_id: int, filename: str) -> None:
+    data = svc.read_pdf(filename)
+    if data is None:
+        st.error("The supporting document is missing or not a valid PDF.")
+        return
+    st.download_button(
+        "Download PDF", data, file_name=f"request_{request_id}.pdf",
+        mime="application/pdf", key=f"ar_dl_{request_id}",
+    )
+    if hasattr(st, "pdf"):
+        try:
+            st.pdf(data, height=600)
+            return
+        except Exception:
+            pass  # viewer package not installed, use the fallback below
+    encoded = base64.b64encode(data).decode()
+    st.markdown(
+        f'<iframe src="data:application/pdf;base64,{encoded}" '
+        f'width="100%" height="600" type="application/pdf"></iframe>',
+        unsafe_allow_html=True,
+    )
+
+
+def _show_request(r: dict) -> None:
+    rid = r["request_id"]
+    with st.container(border=True):
+        top_left, top_right = st.columns([3, 1])
+        top_left.markdown(f"**Request #{rid}**")
+        top_right.markdown(f"**{r['status']}**")
+
+        c1, c2, c3 = st.columns(3)
+        c1.caption("Student ID")
+        c1.write(r["student_id"])
+        c2.caption("Student Name")
+        c2.write(r["student_name"])
+        c3.caption("Course")
+        c3.write(f"{r['course_id']} {r['course_name']} ({r['section']})")
+
+        st.caption("Reason")
+        st.text(r["reason"])  # plain text: nothing a student typed is rendered as HTML
+
+        st.caption("Supporting document")
+        if r["document_path"]:
+            pdf_key = f"ar_show_{rid}"
+            if st.session_state.get(pdf_key):
+                if st.button("Hide PDF", key=f"ar_hide_{rid}"):
+                    st.session_state[pdf_key] = False
+                    st.rerun()
+                _show_pdf(rid, r["document_path"])
+            elif st.button("View PDF", key=f"ar_view_{rid}"):
+                st.session_state[pdf_key] = True
+                st.rerun()
+        else:
+            st.write("No document attached.")
+
+        if r["status"] == "Pending":
+            b1, b2, _ = st.columns([1, 1, 4])
+            if b1.button("Accept", type="primary", key=f"ar_acc_{rid}"):
+                _review(rid, "Accepted")
+            if b2.button("Reject", key=f"ar_rej_{rid}"):
+                _review(rid, "Rejected")
+        else:
+            when = (
+                r["reviewed_at"].strftime("%d %b %Y, %I:%M %p")
+                if r["reviewed_at"] else "-"
+            )
+            st.caption(f"{r['status']} by {r['reviewer_name'] or '-'} on {when}")
+
+
+# ---- Requests, grouped by class date (already sorted newest first) ----
+if not requests_list:
+    st.info("No requests found.")
+
+groups: dict = {}
+for r in requests_list:
+    groups.setdefault(r["class_date"], []).append(r)
+
+for class_date, items in groups.items():
+    pending_here = sum(1 for x in items if x["status"] == "Pending")
+    title = f"{class_date.strftime('%A, %d %b %Y')}  ({len(items)} request(s)"
+    title += f", {pending_here} pending)" if pending_here else ")"
+
+    with st.expander(title, expanded=pending_here > 0):
+        for r in items:
+            _show_request(r)
+
+==================== C:\projek\views\3_Class_Management.py ====================
+
+"""views/3_Class_Management.py - Start and end classes."""
+
+import html
+
+import streamlit as st
+
+import config
+import database
+from services import attendance_service as att
+from services import session_service as ses
+
+st.subheader("Class Management")
+
+lecturer_id = st.session_state["lecturer_id"]
+
+# Message left behind by the previous click (stays until the next click)
+flash = st.session_state.pop("cm_flash", None)
+if flash:
+    kind, text = flash
+    {"success": st.success, "error": st.error, "warning": st.warning}[kind](text)
+
+# ---- Course selection ----
+try:
+    offerings = att.get_offerings(lecturer_id)
+except database.DatabaseError as err:
+    st.error(str(err))
+    st.stop()
+
+if not offerings:
+    st.warning("No courses are assigned to your account.")
+    st.stop()
+
+labels = {
+    o["offering_id"]: f"{o['course_id']} - {o['course_name']} "
+                      f"(Section {o['section']}, {o['semester']})"
+    for o in offerings
+}
+offering_id = st.selectbox(
+    "Course", options=list(labels), format_func=labels.get, key="cm_course"
+)
+
+# ---- Timetable of the selected course ----
+try:
+    schedule = ses.get_schedule(offering_id)
+except database.DatabaseError as err:
+    st.error(str(err))
+    st.stop()
+
+with st.container(border=True):
+    st.markdown("**Timetable**")
+    if schedule:
+        for s in schedule:
+            day = ses.DAY_NAMES.get(int(s["day_of_week"]), str(s["day_of_week"]))
+            start = att.to_time(s["start_time"]).strftime("%I:%M %p")
+            end = att.to_time(s["end_time"]).strftime("%I:%M %p")
+            st.write(f"{day}, {start} - {end}, Room {s['room']}")
+    else:
+        st.caption("No timetable found for this course.")
+
+
+def _flash_and_rerun(kind: str, text: str) -> None:
+    st.session_state["cm_flash"] = (kind, text)
+    st.rerun()
+
+
+def _show_start_panel(offering_id: int) -> None:
+    st.info("No class is active in this room.")
+    now = att.now_local()
+    slot = ses.find_slot(offering_id, now)
+
+    if slot is not None:
+        start = att.to_time(slot["start_time"]).strftime("%I:%M %p")
+        end = slot["end_dt"].strftime("%I:%M %p")
+        st.write(f"Today's class: **{start} - {end}**, Room {slot['room']}")
+    elif config.ALLOW_OFF_SCHEDULE:
+        st.warning(
+            "Test mode: this course has no class today. "
+            "You may still start it (it will last 2 hours)."
+        )
+    else:
+        st.warning(
+            "This course has no class scheduled for today, "
+            "or today's class has already finished."
+        )
+
+    can_start = slot is not None or config.ALLOW_OFF_SCHEDULE
+    if st.button("Start Class", type="primary", disabled=not can_start, key="cm_start"):
+        try:
+            result = ses.start_session(offering_id, lecturer_id)
+        except ses.SessionError as err:
+            _flash_and_rerun("error", str(err))
+        except database.DatabaseError as err:
+            _flash_and_rerun("error", str(err))
+        if result["reopened"]:
+            _flash_and_rerun(
+                "success",
+                "Class resumed. Students who already scanned are kept as Present.",
+            )
+        _flash_and_rerun("success", "Class started. Students can scan their cards now.")
+
+
+def _show_active_panel(active: dict) -> None:
+    start_dt, end_dt = att.session_start_end(active)
+    now = att.now_local()
+    total, present, not_scanned = ses.get_session_counts(
+        active["session_id"], active["offering_id"]
+    )
+
+    st.success("â— ACTIVE - students can scan their cards now")
+    st.markdown(
+        f"<div style='font-size:1.8rem; font-weight:700; color:#1B2A4A; "
+        f"line-height:1.3; margin-bottom:0.5rem;'>"
+        f"{html.escape(active['course_name'])}</div>",
+        unsafe_allow_html=True,
+    )
+
+    a1, a2, a3 = st.columns(3)
+    a1.metric("Class Date", active["class_date"].strftime("%d %b %Y"))
+    a2.metric("Start Time", start_dt.strftime("%I:%M %p"))
+    a3.metric("End Time", end_dt.strftime("%I:%M %p") if end_dt else "-")
+
+    b1, b2, b3 = st.columns(3)
+    b1.metric("Remaining Time", att.format_remaining(end_dt, now))
+    b2.metric("Students Present", f"{present} / {total}")
+    b3.metric("Students Not Scanned", not_scanned)
+
+    st.divider()
+    confirm = st.checkbox(
+        "Yes, end this class now. Students who have not scanned will be marked Absent.",
+        key=f"cm_confirm_{active['session_id']}",
+    )
+    if st.button("End Class", type="primary", disabled=not confirm, key="cm_end"):
+        try:
+            result = ses.end_session(
+                active["session_id"], lecturer_id=lecturer_id, manual=True
+            )
+        except ses.SessionError as err:
+            _flash_and_rerun("error", str(err))
+        except database.DatabaseError as err:
+            _flash_and_rerun("error", str(err))
+        if result is None:
+            _flash_and_rerun("warning", "This class had already ended.")
+        _flash_and_rerun(
+            "success",
+            f"Class ended. {len(result['absent'])} student(s) marked Absent.",
+        )
+
+
+@st.fragment(run_every=1)
+def live_panel(offering_id: int) -> None:
+    try:
+        ses.auto_end_expired()
+        active = ses.get_active_session()
+    except database.DatabaseError as err:
+        st.error(str(err))
+        return
+
+    if active is None:
+        _show_start_panel(offering_id)
+    elif active["lecturer_id"] != lecturer_id:
+        st.warning(
+            f"Another lecturer's class is active in this room "
+            f"({active['course_name']}). You can start a class after it ends."
+        )
+    else:
+        _show_active_panel(active)
+
+
+live_panel(offering_id)
+
+==================== C:\projek\backend.py ====================
+
+"""backend.py - Card scans, auto-end classes, class reminders, Telegram bot.
+
+Run with:  python backend.py
+"""
+
+import hmac
+import logging
+import re
+import threading
+import time
+
+from flask import Flask, jsonify, request
+
+import config
+import database
+from services import presence_service as presence
+from services import session_service as ses
+from services import telegram_bot, telegram_service
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("nfcguard.backend")
+
+_STUDENT_ID = re.compile(r"^[A-Za-z0-9]{3,20}$")
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 1024  # scan requests are tiny
+
+
+def _api_key_is_valid() -> bool:
+    supplied = request.headers.get("X-API-Key", "")
+    return hmac.compare_digest(
+        supplied.encode("utf-8"), config.ESP32_API_KEY.encode("utf-8")
+    )
+
+
+@app.get("/api/health")
+def health():
+    return jsonify({"status": "ok"})
+
+
+@app.post("/api/scan")
+def scan():
+    if not _api_key_is_valid():
+        return jsonify({"ok": False, "code": "unauthorized", "message": "Invalid API key"}), 401
+
+    data = request.get_json(silent=True) or {}
+    uid = data.get("uid")
+    if not isinstance(uid, str) or len(uid) > 40:
+        return jsonify({"ok": False, "code": "bad_request", "message": "uid is required"}), 400
+
+    try:
+        result = ses.process_scan(uid)
+    except database.DatabaseError:
+        logger.exception("Database problem while processing a scan")
+        return jsonify({"ok": False, "code": "server_error", "message": "Server error"}), 500
+
+    # HTTP 200 means "the request was processed". Look at "ok" for the result.
+    return jsonify(result)
+
+
+def _unauthorized():
+    return jsonify({"ok": False, "code": "unauthorized", "message": "Invalid API key"}), 401
+
+
+@app.post("/api/motion")
+def motion():
+    """The ESP32 reports that the PIR sensor confirmed movement."""
+    if not _api_key_is_valid():
+        return _unauthorized()
+    presence.record_motion()
+    return jsonify({"ok": True})
+
+
+@app.get("/api/camera-state")
+def camera_state():
+    """Laptop 1 asks this every 2 seconds: should the camera be on?"""
+    if not _api_key_is_valid():
+        return _unauthorized()
+    try:
+        active = ses.get_active_session()
+    except database.DatabaseError:
+        logger.exception("Database problem while checking the camera state")
+        return jsonify({"ok": False, "code": "server_error", "message": "Server error"}), 500
+
+    if active is None:
+        return jsonify({"ok": True, "camera_on": False, "reason": "no_active_class"})
+    if config.REQUIRE_PIR and not presence.has_recent_motion():
+        return jsonify({"ok": True, "camera_on": False, "reason": "no_motion"})
+    return jsonify({"ok": True, "camera_on": True, "reason": "ok"})
+
+
+@app.post("/api/face")
+def face():
+    """Laptop 1 reports a recognised face: {"student_id": "...", "score": 0.7}."""
+    if not _api_key_is_valid():
+        return _unauthorized()
+
+    data = request.get_json(silent=True) or {}
+    student_id = data.get("student_id")
+    score = data.get("score", 0.0)
+    if not isinstance(student_id, str) or not _STUDENT_ID.match(student_id):
+        return jsonify({"ok": False, "code": "bad_request", "message": "student_id is required"}), 400
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return jsonify({"ok": False, "code": "bad_request", "message": "score must be a number"}), 400
+
+    student_id = student_id.upper()
+    try:
+        known = database.fetch_one(
+            "SELECT 1 AS ok FROM students WHERE student_id = %s", (student_id,)
+        )
+    except database.DatabaseError:
+        logger.exception("Database problem while saving a face")
+        return jsonify({"ok": False, "code": "server_error", "message": "Server error"}), 500
+    if known is None:
+        return jsonify({"ok": False, "code": "unknown_student", "message": "Unknown student"}), 404
+
+    presence.record_face(student_id, float(score))
+    return jsonify({"ok": True})
+
+
+@app.get("/api/presence")
+def presence_state():
+    """For testing: what the backend remembers about motion and faces."""
+    if not _api_key_is_valid():
+        return _unauthorized()
+    return jsonify({"ok": True, **presence.snapshot()})
+
+
+def _auto_end_loop() -> None:
+    """Every 15 seconds, end classes whose scheduled end time has passed."""
+    while True:
+        try:
+            ended = ses.auto_end_expired()
+            if ended:
+                logger.info("Auto-ended %s class session(s)", ended)
+        except Exception:
+            logger.exception("Auto-end check failed")
+        time.sleep(15)
+
+
+def _reminder_loop() -> None:
+    """Every minute, remind students whose class starts within 15 minutes."""
+    while True:
+        try:
+            telegram_service.send_class_reminders()
+        except Exception:
+            logger.exception("Class reminder check failed")
+        time.sleep(60)
+
+
+if __name__ == "__main__":
+    if not config.ESP32_API_KEY:
+        raise SystemExit("ESP32_API_KEY is empty. Fill it in your .env file first.")
+
+    threading.Thread(target=_auto_end_loop, daemon=True).start()
+
+    if telegram_service.is_configured():
+        threading.Thread(target=telegram_bot.run, daemon=True).start()
+        threading.Thread(target=_reminder_loop, daemon=True).start()
+    else:
+        logger.warning("TELEGRAM_BOT_TOKEN is empty, so the Telegram bot is off.")
+
+    logger.info("NFCGuard backend running on port %s", config.BACKEND_PORT)
+    app.run(
+        host=config.BACKEND_HOST,
+        port=config.BACKEND_PORT,
+        debug=False,
+        threaded=True,
+    )
+
+==================== C:\projek\config.py ====================
+
+"""config.py - Loads all settings from the .env file."""
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+
+def _require(name: str) -> str:
+    """Return a required setting, or stop with a clear message."""
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(
+            f"Missing setting '{name}'. Open your .env file and add it."
+        )
+    return value
+
+
+# --- Database ---
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = int(os.getenv("DB_PORT", "3306"))
+DB_USER = _require("DB_USER")
+DB_PASSWORD = _require("DB_PASSWORD")
+DB_NAME = os.getenv("DB_NAME", "nfcguard_db")
+DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "5"))
+DB_TIME_ZONE = os.getenv("DB_TIME_ZONE", "+08:00")
+
+# --- App ---
+APP_NAME = "NFCGuard"
+APP_TAGLINE = "Smart Attendance & Absence Management System"
+APP_TIMEZONE = os.getenv("APP_TIMEZONE", "Asia/Kuala_Lumpur")
+
+# --- Uploads ---
+UPLOAD_DIR = BASE_DIR / os.getenv("UPLOAD_DIR", "uploads")
+MAX_PDF_MB = int(os.getenv("MAX_PDF_MB", "5"))
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+# --- Used in later stages (may be empty for now) ---
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+ESP32_API_KEY = os.getenv("ESP32_API_KEY", "")
+
+# --- Stage 5 ---
+ALLOW_OFF_SCHEDULE = os.getenv("ALLOW_OFF_SCHEDULE", "false").strip().lower() == "true"
+BACKEND_HOST = os.getenv("BACKEND_HOST", "0.0.0.0")
+BACKEND_PORT = int(os.getenv("BACKEND_PORT", "5000"))
+
+# --- Stage 6: PIR + face + card ---
+# How long (seconds) a PIR motion event keeps the camera awake and counts for a scan
+PIR_WINDOW_SECONDS = int(os.getenv("PIR_WINDOW_SECONDS", "30"))
+# How long (seconds) a recognised face stays valid for a card scan
+FACE_WINDOW_SECONDS = int(os.getenv("FACE_WINDOW_SECONDS", "20"))
+# Turn a check off (false) for testing without that hardware
+REQUIRE_PIR = os.getenv("REQUIRE_PIR", "true").strip().lower() == "true"
+REQUIRE_FACE = os.getenv("REQUIRE_FACE", "true").strip().lower() == "true"
+
+==================== C:\projek\database.py ====================
+
+"""database.py - All MySQL access for NFCGuard goes through this file."""
+
+import logging
+from contextlib import contextmanager
+
+from mysql.connector import Error, pooling
+
+import config
+
+logger = logging.getLogger("nfcguard.database")
+
+_pool = None
+
+
+class DatabaseError(Exception):
+    """Raised when something goes wrong with the database."""
+
+
+def _get_pool():
+    """Create the connection pool the first time it is needed."""
+    global _pool
+    if _pool is None:
+        try:
+            _pool = pooling.MySQLConnectionPool(
+                pool_name="nfcguard_pool",
+                pool_size=config.DB_POOL_SIZE,
+                host=config.DB_HOST,
+                port=config.DB_PORT,
+                user=config.DB_USER,
+                password=config.DB_PASSWORD,
+                database=config.DB_NAME,
+                charset="utf8mb4",
+                time_zone=config.DB_TIME_ZONE,
+                autocommit=False,
+            )
+        except Error as err:
+            logger.error("Could not create connection pool: %s", err)
+            raise DatabaseError(
+                "Cannot connect to the database. Check that MySQL is running "
+                "and that the DB_* values in your .env file are correct."
+            ) from err
+    return _pool
+
+
+@contextmanager
+def get_db():
+    """
+    Give a connection, then commit if all went well or roll back on error.
+
+    Usage:
+        with get_db() as conn:
+            cur = conn.cursor(dictionary=True)
+            cur.execute("SELECT ...", (value,))
+    """
+    try:
+        conn = _get_pool().get_connection()
+    except Error as err:
+        logger.error("Could not get a connection: %s", err)
+        raise DatabaseError("Database is busy or unavailable.") from err
+
+    try:
+        yield conn
+        conn.commit()
+    except Error as err:
+        conn.rollback()
+        logger.error("Database error: %s", err)
+        raise DatabaseError(f"Database error: {err.msg}") from err
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()  # returns the connection to the pool
+
+
+def fetch_all(query: str, params: tuple | None = None) -> list[dict]:
+    """Run a SELECT and return all rows as a list of dictionaries."""
+    with get_db() as conn:
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(query, params or ())
+            return cur.fetchall()
+        finally:
+            cur.close()
+
+
+def fetch_one(query: str, params: tuple | None = None) -> dict | None:
+    """Run a SELECT and return the first row (or None)."""
+    with get_db() as conn:
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(query, params or ())
+            return cur.fetchone()
+        finally:
+            cur.close()
+
+
+def execute(query: str, params: tuple | None = None) -> tuple[int, int]:
+    """
+    Run an INSERT / UPDATE / DELETE.
+    Returns (rows_affected, last_inserted_id).
+    """
+    with get_db() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute(query, params or ())
+            return cur.rowcount, cur.lastrowid
+        finally:
+            cur.close()
+
+==================== C:\projek\NFCGuard.py ====================
+
+"""NFCGuard.py - Entry point: login check, sidebar, page routing."""
+
+import streamlit as st
+
+import config
+import ui
+
+st.set_page_config(
+    page_title=config.APP_NAME,
+    page_icon="ðŸ›¡ï¸",
+    layout="wide",
+)
+
+# Exactly four pages
+pages = [
+    st.Page("views/0_Dashboard.py", title="Dashboard", icon="ðŸ“Š", default=True),
+    st.Page("views/1_Attendance.py", title="Attendance", icon="ðŸ“‹"),
+    st.Page("views/2_Absence_Requests.py", title="Absence Requests", icon="ðŸ“"),
+    st.Page("views/3_Class_Management.py", title="Class Management", icon="ðŸ«"),
+]
+
+ui.require_login()       # shows the login form and stops if not logged in
+ui.show_sidebar(pages)
+ui.show_header()
+
+# The built-in menu is hidden because ui.show_sidebar draws the menu itself
+st.navigation(pages, position="hidden").run()
+
+==================== C:\projek\seed_absence_requests.py ====================
+
+"""seed_absence_requests.py - Sample absence requests. Run: python seed_absence_requests.py"""
+
+import random
+from io import BytesIO
+
+from reportlab.pdfgen import canvas
+
+import database
+from services import absence_service as svc
+
+rng = random.Random(7)
+
+REASONS = [
+    "I had a high fever and the doctor gave me medical leave.",
+    "Family emergency. I had to travel back to my hometown.",
+    "My bus broke down on the way to campus.",
+    "I was admitted to the clinic for food poisoning.",
+    "I represented the faculty in a university sports event.",
+    "My grandmother passed away and I attended the funeral.",
+    "I had a dental surgery appointment that morning.",
+]
+
+
+def make_pdf(title: str) -> bytes:
+    buf = BytesIO()
+    pdf = canvas.Canvas(buf)
+    pdf.setFont("Helvetica-Bold", 16)
+    pdf.drawString(72, 760, title)
+    pdf.setFont("Helvetica", 11)
+    pdf.drawString(72, 735, "Sample supporting document for NFCGuard testing.")
+    pdf.save()
+    return buf.getvalue()
+
+
+def main() -> None:
+    rows = database.fetch_all(
+        "SELECT a.session_id, a.student_id, o.lecturer_id "
+        "FROM attendance a "
+        "JOIN class_sessions cs ON cs.session_id = a.session_id "
+        "JOIN course_offerings o ON o.offering_id = cs.offering_id "
+        "WHERE a.status = 'Absent' AND cs.status = 'Ended' "
+        "ORDER BY a.session_id, a.student_id"
+    )
+    rng.shuffle(rows)
+
+    created = []
+    for row in rows:
+        if len(created) >= 14:
+            break
+        document = None
+        if len(created) % 2 == 0:
+            document = svc.save_pdf(make_pdf(f"Medical Certificate - {row['student_id']}"))
+        try:
+            request_id = svc.create_request(
+                row["student_id"], row["session_id"], rng.choice(REASONS), document
+            )
+        except svc.AbsenceError:
+            continue  # already exists, skip
+        created.append((request_id, row["lecturer_id"]))
+
+    # Review 3 of them so every status can be seen on the page
+    decisions = ["Accepted", "Accepted", "Rejected"]
+    for (request_id, lecturer_id), decision in zip(created, decisions):
+        svc.review_request(request_id, lecturer_id, decision)
+
+    print(f"Created {len(created)} requests ({len(created) - 3} Pending).")
+
+
+if __name__ == "__main__":
+    main()
+
+==================== C:\projek\seed_data.py ====================
+
+"""seed_data.py - Fill NFCGuard with realistic sample data.
+
+Run:  python seed_data.py
+Safe to run again: it skips anything that already exists.
+"""
+
+import random
+from datetime import datetime, timedelta
+
+import database
+from services import attendance_service as att
+from services import auth_service
+
+SEMESTER = "2026/2027"
+ROOM = "FTMK-01"
+WEEKS_OF_HISTORY = 4
+CLEAN_OLD_SESSIONS = True  # delete old sessions/attendance first
+
+rng = random.Random(2026)  # same "random" data every time
+
+# (lecturer_id, name, username). Password = username + "@123"
+NEW_LECTURERS = [
+    ("L003", "Dr Norasyikin", "norasyikin"),
+    ("L004", "Dr Jack", "jack"),
+    ("L005", "Dr Rizuan", "rizuan"),
+]
+
+NEW_COURSES = [
+    ("BITD2113", "Data Structures and Algorithms", 3),
+    ("BITM2213", "Software Engineering", 3),
+]
+
+NEW_STUDENT_NAMES = [
+    "Muhammad Haziq", "Nurul Izzati", "Ahmad Danial", "Siti Zulaikha",
+    "Mohd Firdaus", "Nur Aina", "Amirul Hakim", "Farah Nadia",
+    "Hafiz Rahman", "Nurul Huda", "Zulhilmi Yusof", "Aisyah Humaira",
+    "Irfan Syafiq", "Balqis Aminah", "Khairul Anuar", "Nabila Sofea",
+    "Syafiq Azman", "Hanis Qistina", "Aiman Hakimi", "Sarah Izzatul",
+    "Faizal Idris", "Liyana Mazlan", "Azri Iskandar", "Maisarah Johari",
+    "Daniel Haikal", "Wan Nurin", "Imran Hadi", "Puteri Alya",
+    "Luqman Hakim", "Aqilah Zahra", "Hazim Naufal", "Syuhada Rosli",
+    "Adli Rahim", "Dania Farhana", "Ridhwan Shah",
+]  # 35 names = students 6 to 40
+
+# day: 1 = Monday ... 5 = Friday.  students = positions in the 40-student list
+OFFERINGS = [
+    # course,     lecturer, section, day, start,      end,        students
+    ("BITU1013", "L001", "S1", 1, "10:00:00", "12:00:00", range(0, 20)),
+    ("BITP1113", "L002", "S1", 1, "14:00:00", "16:00:00", range(0, 20)),
+    ("BITS1213", "L002", "S1", 2, "10:00:00", "12:00:00", range(0, 15)),
+    ("BITU1013", "L003", "S2", 3, "10:00:00", "12:00:00", range(20, 40)),
+    ("BITD2113", "L003", "S1", 3, "14:00:00", "16:00:00", range(10, 35)),
+    ("BITP1113", "L004", "S2", 4, "10:00:00", "12:00:00", range(20, 40)),
+    ("BITM2213", "L004", "S1", 4, "14:00:00", "16:00:00", range(5, 30)),
+    ("BITS1213", "L005", "S2", 5, "08:00:00", "10:00:00", range(15, 40)),
+]
+
+STUDENT_IDS = [f"B03261{n:04d}" for n in range(1, 41)]
+
+
+def to_t(text: str):
+    return datetime.strptime(text, "%H:%M:%S").time()
+
+
+# ---------------------------------------------------------------
+def clean_old() -> None:
+    print("Deleting old absence requests, attendance and sessions...")
+    database.execute("DELETE FROM absence_requests")
+    database.execute("DELETE FROM attendance")
+    database.execute("DELETE FROM class_sessions")
+
+
+def seed_lecturers() -> None:
+    for lid, name, username in NEW_LECTURERS:
+        found = database.fetch_one(
+            "SELECT lecturer_id FROM lecturers "
+            "WHERE lecturer_id = %s OR username = %s",
+            (lid, username),
+        )
+        if found:
+            print(f"  lecturer {username}: already exists, skipped")
+            continue
+        database.execute(
+            "INSERT INTO lecturers "
+            "(lecturer_id, lecturer_name, email, username, password_hash) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (lid, name, f"{username}@example.com", username,
+             auth_service.hash_password(f"{username}@123")),
+        )
+        print(f"  lecturer {username}: created (password {username}@123)")
+
+
+def seed_courses() -> None:
+    for cid, name, credits in NEW_COURSES:
+        if database.fetch_one(
+            "SELECT course_id FROM courses WHERE course_id = %s", (cid,)
+        ):
+            continue
+        database.execute(
+            "INSERT INTO courses (course_id, course_name, credit_hours) "
+            "VALUES (%s, %s, %s)",
+            (cid, name, credits),
+        )
+        print(f"  course {cid}: created")
+
+
+def seed_students() -> None:
+    created = 0
+    for number, sid in enumerate(STUDENT_IDS, start=1):
+        uid = f"04AA{number:04d}"
+        if number <= 5:
+            # Existing students: only fill the card UID if it is empty
+            database.execute(
+                "UPDATE students SET nfc_uid = %s "
+                "WHERE student_id = %s AND nfc_uid IS NULL",
+                (uid, sid),
+            )
+            continue
+        if database.fetch_one(
+            "SELECT student_id FROM students WHERE student_id = %s", (sid,)
+        ):
+            continue
+        database.execute(
+            "INSERT INTO students (student_id, student_name, email, nfc_uid) "
+            "VALUES (%s, %s, %s, %s)",
+            (sid, NEW_STUDENT_NAMES[number - 6],
+             f"{sid.lower()}@student.example.com", uid),
+        )
+        created += 1
+    print(f"  students: {created} created")
+
+
+def ensure_offering(course: str, lecturer: str, section: str) -> int:
+    row = database.fetch_one(
+        "SELECT offering_id FROM course_offerings "
+        "WHERE course_id = %s AND section = %s AND semester = %s",
+        (course, section, SEMESTER),
+    )
+    if row:
+        return row["offering_id"]
+    _, new_id = database.execute(
+        "INSERT INTO course_offerings (course_id, lecturer_id, semester, section) "
+        "VALUES (%s, %s, %s, %s)",
+        (course, lecturer, SEMESTER, section),
+    )
+    return new_id
+
+
+def ensure_schedule(offering_id: int, day: int, start: str, end: str) -> int:
+    row = database.fetch_one(
+        "SELECT schedule_id FROM class_schedule "
+        "WHERE offering_id = %s AND day_of_week = %s",
+        (offering_id, day),
+    )
+    if row:
+        return row["schedule_id"]
+    _, new_id = database.execute(
+        "INSERT INTO class_schedule "
+        "(offering_id, day_of_week, start_time, end_time, room) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (offering_id, day, start, end, ROOM),
+    )
+    return new_id
+
+
+def ensure_enrollments(offering_id: int, positions) -> None:
+    with database.get_db() as conn:
+        cur = conn.cursor()
+        cur.executemany(
+            "INSERT IGNORE INTO enrollments (offering_id, student_id) VALUES (%s, %s)",
+            [(offering_id, STUDENT_IDS[i]) for i in positions],
+        )
+        cur.close()
+
+
+def seed_history(entries: list[dict], rates: dict) -> int:
+    today = att.now_local().date()
+    created = 0
+    with database.get_db() as conn:
+        cur = conn.cursor(buffered=True)
+        for e in entries:
+            delta = (today.isoweekday() - e["day"]) % 7 or 7
+            last = today - timedelta(days=delta)
+
+            cur.execute(
+                "SELECT student_id FROM enrollments "
+                "WHERE offering_id = %s ORDER BY student_id",
+                (e["offering_id"],),
+            )
+            students = [r[0] for r in cur.fetchall()]
+
+            for week in range(WEEKS_OF_HISTORY):
+                day = last - timedelta(days=7 * week)
+                cur.execute(
+                    "SELECT 1 FROM class_sessions "
+                    "WHERE schedule_id = %s AND class_date = %s",
+                    (e["schedule_id"], day),
+                )
+                if cur.fetchone():
+                    continue
+                cur.execute(
+                    "INSERT INTO class_sessions "
+                    "(offering_id, schedule_id, class_date, start_time, end_time, status) "
+                    "VALUES (%s, %s, %s, %s, %s, 'Ended')",
+                    (e["offering_id"], e["schedule_id"], day, e["start"], e["end"]),
+                )
+                session_id = cur.lastrowid
+                start_dt = datetime.combine(day, e["start"])
+
+                rows = []
+                for sid in students:
+                    if rng.random() < rates.get(sid, 0.85):
+                        scan = start_dt + timedelta(seconds=rng.randint(0, 900))
+                        rows.append((session_id, sid, scan, "Present"))
+                    else:
+                        rows.append((session_id, sid, None, "Absent"))
+                cur.executemany(
+                    "INSERT INTO attendance (session_id, student_id, scan_time, status) "
+                    "VALUES (%s, %s, %s, %s)",
+                    rows,
+                )
+                created += 1
+        cur.close()
+    return created
+
+
+def check_overlaps() -> None:
+    clashes = database.fetch_all(
+        "SELECT a.schedule_id AS a_id, b.schedule_id AS b_id "
+        "FROM class_schedule a JOIN class_schedule b "
+        "  ON a.day_of_week = b.day_of_week AND a.schedule_id < b.schedule_id "
+        " AND a.start_time < b.end_time AND b.start_time < a.end_time "
+        "WHERE a.room = %s AND b.room = %s",
+        (ROOM, ROOM),
+    )
+    if clashes:
+        print("WARNING: these timetable slots overlap in the same room:")
+        for c in clashes:
+            print(f"   schedule {c['a_id']} and schedule {c['b_id']}")
+    else:
+        print("  timetable check: no overlaps in", ROOM)
+
+
+def main() -> None:
+    print("=== NFCGuard: Sample Data ===\n")
+    if CLEAN_OLD_SESSIONS:
+        answer = input(
+            "This DELETES all old sessions and attendance. Type YES to continue: "
+        )
+        if answer.strip() != "YES":
+            print("Cancelled. Nothing was changed.")
+            return
+        clean_old()
+
+    print("\nLecturers")
+    seed_lecturers()
+    print("Courses")
+    seed_courses()
+    print("Students")
+    seed_students()
+
+    print("Offerings, timetable and enrolments")
+    entries = []
+    for course, lecturer, section, day, start, end, positions in OFFERINGS:
+        offering_id = ensure_offering(course, lecturer, section)
+        schedule_id = ensure_schedule(offering_id, day, start, end)
+        ensure_enrollments(offering_id, positions)
+        entries.append({
+            "offering_id": offering_id, "schedule_id": schedule_id,
+            "day": day, "start": to_t(start), "end": to_t(end),
+        })
+        print(f"  {course} {section} ({lecturer}): offering {offering_id}")
+
+    check_overlaps()
+
+    print("\nAttendance history")
+    rates = {sid: rng.uniform(0.55, 0.98) for sid in STUDENT_IDS}
+    created = seed_history(entries, rates)
+    print(f"  {created} past class sessions created")
+
+    print("\nDone. Logins: lecturer1, faiz (existing passwords), "
+          "norasyikin, jack, rizuan (username@123)")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except database.DatabaseError as err:
+        print(f"\nDatabase error: {err}")
+
+==================== C:\projek\set_password.py ====================
+
+"""set_password.py - Set a lecturer's password. Run: python set_password.py"""
+
+import getpass
+
+import database
+from services import auth_service
+
+
+def main() -> None:
+    print("=== NFCGuard: Set Lecturer Password ===\n")
+    username = input("Lecturer username (e.g. lecturer1): ").strip()
+
+    if not auth_service.is_valid_username(username):
+        print("Invalid username format.")
+        return
+
+    password = getpass.getpass("New password (hidden): ")
+    confirm = getpass.getpass("Confirm password (hidden): ")
+
+    if password != confirm:
+        print("Passwords do not match.")
+        return
+
+    try:
+        updated = auth_service.set_lecturer_password(username, password)
+    except ValueError as err:
+        print(err)
+        return
+    except database.DatabaseError as err:
+        print(f"Database error: {err}")
+        return
+
+    if updated:
+        print(f"\nPassword updated for '{username}'.")
+    else:
+        print(f"\nNo lecturer found with username '{username}'.")
+
+
+if __name__ == "__main__":
+    main()
+
+==================== C:\projek\simulate_face.py ====================
+
+"""simulate_face.py - Pretends to be Laptop 1 (face recognised).
+
+Usage: python simulate_face.py B032610001
+       python simulate_face.py B032610001 0.82     (optional score)
+"""
+
+import sys
+
+import requests
+
+import config
+
+URL = f"http://localhost:{config.BACKEND_PORT}/api/face"
+
+
+def main() -> None:
+    if len(sys.argv) not in (2, 3):
+        print("Usage: python simulate_face.py <STUDENT_ID> [SCORE]")
+        return
+    try:
+        score = float(sys.argv[2]) if len(sys.argv) == 3 else 0.8
+    except ValueError:
+        print("SCORE must be a number, for example 0.8")
+        return
+
+    try:
+        response = requests.post(
+            URL,
+            json={"student_id": sys.argv[1], "score": score},
+            headers={"X-API-Key": config.ESP32_API_KEY},
+            timeout=5,
+        )
+    except requests.RequestException:
+        print("Cannot reach the backend. Is 'python backend.py' running?")
+        return
+    print(f"HTTP {response.status_code}: {response.text.strip()}")
+    print(f"The face stays valid for {config.FACE_WINDOW_SECONDS} seconds.")
+
+
+if __name__ == "__main__":
+    main()
+
+==================== C:\projek\simulate_motion.py ====================
+
+"""simulate_motion.py - Pretends to be the ESP32 PIR sensor.  Usage: python simulate_motion.py"""
+
+import requests
+
+import config
+
+URL = f"http://localhost:{config.BACKEND_PORT}/api/motion"
+
+
+def main() -> None:
+    try:
+        response = requests.post(
+            URL, json={}, headers={"X-API-Key": config.ESP32_API_KEY}, timeout=5
+        )
+    except requests.RequestException:
+        print("Cannot reach the backend. Is 'python backend.py' running?")
+        return
+    print(f"HTTP {response.status_code}: {response.text.strip()}")
+    print(f"Motion stays valid for {config.PIR_WINDOW_SECONDS} seconds.")
+
+
+if __name__ == "__main__":
+    main()
+
+==================== C:\projek\simulate_scan.py ====================
+
+"""simulate_scan.py - Pretends to be the ESP32.  Usage: python simulate_scan.py 04AA0001"""
+
+import sys
+
+import requests
+
+import config
+
+URL = f"http://localhost:{config.BACKEND_PORT}/api/scan"
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        print("Usage: python simulate_scan.py <CARD_UID>")
+        return
+
+    try:
+        response = requests.post(
+            URL,
+            json={"uid": sys.argv[1]},
+            headers={"X-API-Key": config.ESP32_API_KEY},
+            timeout=5,
+        )
+    except requests.RequestException:
+        print("Cannot reach the backend. Is 'python backend.py' running?")
+        return
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = response.text
+    print(f"HTTP {response.status_code}: {body}")
+
+
+if __name__ == "__main__":
+    main()
+
+==================== C:\projek\test_connection.py ====================
+
+"""test_connection.py - Stage 1 check. Run: python test_connection.py"""
+
+import config
+import database
+
+EXPECTED_TABLES = [
+    "students", "lecturers", "courses", "course_offerings", "enrollments",
+    "class_schedule", "class_sessions", "attendance", "absence_requests",
+    "telegram_accounts",
+]
+
+
+def column_info(table: str, column: str) -> dict | None:
+    return database.fetch_one(
+        "SELECT IS_NULLABLE AS is_nullable FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+        (config.DB_NAME, table, column),
+    )
+
+
+def main() -> None:
+    print("=== NFCGuard Stage 1: Database Check ===\n")
+
+    # 1. Connection
+    try:
+        info = database.fetch_one(
+            "SELECT DATABASE() AS db, VERSION() AS version, NOW() AS server_time"
+        )
+    except database.DatabaseError as err:
+        print(f"[FAIL] Connection failed: {err}")
+        return
+    print("[OK]   Connected to MySQL")
+    print(f"       Database    : {info['db']}")
+    print(f"       MySQL ver.  : {info['version']}")
+    print(f"       Server time : {info['server_time']}\n")
+
+    # 2. Tables
+    rows = database.fetch_all(
+        "SELECT TABLE_NAME AS table_name FROM information_schema.TABLES "
+        "WHERE TABLE_SCHEMA = %s",
+        (config.DB_NAME,),
+    )
+    found = {r["table_name"] for r in rows}
+    missing = [t for t in EXPECTED_TABLES if t not in found]
+    if missing:
+        print(f"[FAIL] Missing tables: {', '.join(missing)}")
+    else:
+        print("[OK]   All 10 tables exist\n")
+
+    # 3. Row counts (table names come from our fixed list above, not from users)
+    print("Row counts:")
+    for table in EXPECTED_TABLES:
+        if table in found:
+            result = database.fetch_one(f"SELECT COUNT(*) AS total FROM {table}")
+            print(f"       {table:<20} {result['total']}")
+    print()
+
+    # 4. Column check: students.nfc_uid
+    if column_info("students", "nfc_uid"):
+        print("[OK]   students.nfc_uid exists")
+    else:
+        print("[TODO] students.nfc_uid is missing -> run the Step 5 migration")
+
+    # 5. Column check: attendance.scan_time must allow NULL
+    col = column_info("attendance", "scan_time")
+    if col is None:
+        print("[FAIL] attendance.scan_time not found")
+    elif col["is_nullable"] == "YES":
+        print("[OK]   attendance.scan_time allows NULL")
+    else:
+        print("[TODO] attendance.scan_time is NOT NULL -> run this as admin:")
+        print("       ALTER TABLE attendance MODIFY scan_time DATETIME NULL;")
+
+    print("\nDone.")
+
+
+if __name__ == "__main__":
+    main()
+
+==================== C:\projek\test_db.py ====================
+
+import mysql.connector
+
+try:
+    db = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="Faizis12345@",  # Masukkan kata laluan terus di sini
+        database="nfcguard_db"
+    )
+
+    if db.is_connected():
+        print("Berjaya sambung ke MySQL!")
+
+        cursor = db.cursor()
+        cursor.execute("SELECT * FROM students")
+
+        students = cursor.fetchall()
+
+        print("\nSenarai pelajar:")
+        for student in students:
+            print(student)
+
+        cursor.close()
+        db.close()
+
+except mysql.connector.Error as error:
+    print("Connection error:", error)
+
+==================== C:\projek\ui.py ====================
+
+"""ui.py - Shared styling, sidebar, login form and 'require login' check."""
+
+import base64
+import html
+
+import streamlit as st
+
+import config
+from services import auth_service, login_guard
+
+NAVY = "#1B2A4A"
+LIGHT_GREY = "#F3F5F9"
+LOGO_PATH = config.BASE_DIR / "assets" / "logo.png"
+
+_CSS = f"""
+<style>
+    /* Beri ruang di atas supaya tajuk tidak terpotong */
+    .block-container,
+    [data-testid="stMainBlockContainer"] {{
+        padding-top: 5rem !important;
+    }}
+
+    [data-testid="stSidebar"] {{ background-color: {NAVY}; }}
+    [data-testid="stSidebar"] p,
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] {{
+        color: #FFFFFF;
+    }}
+
+    /* Butang Logout: latar putih, tulisan navy */
+    [data-testid="stSidebar"] button {{
+        background-color: #FFFFFF !important;
+        border: 1px solid #FFFFFF !important;
+    }}
+    [data-testid="stSidebar"] button,
+    [data-testid="stSidebar"] button * {{
+        color: {NAVY} !important;
+        -webkit-text-fill-color: {NAVY} !important;
+        font-weight: 600;
+    }}
+
+    .nfc-title {{
+        color: {NAVY}; font-size: 2.2rem; font-weight: 700;
+        margin: 0; line-height: 1.4;
+    }}
+    .nfc-tagline {{ color: #6B7280; margin-top: 0; margin-bottom: 1.5rem; }}
+    .nfc-card {{
+        background: {LIGHT_GREY}; border-radius: 10px; padding: 1.2rem 1.4rem;
+        border-left: 5px solid {NAVY};
+    }}
+
+    /* Butang utama (Login dan lain-lain): latar navy, tulisan putih */
+    [data-testid="stMain"] button[kind="primary"],
+    [data-testid="stMain"] button[data-testid="stBaseButton-primaryFormSubmit"],
+    [data-testid="stMain"] button[data-testid="stBaseButton-primary"] {{
+        background-color: {NAVY} !important;
+        border-color: {NAVY} !important;
+    }}
+    [data-testid="stMain"] button[kind="primary"] *,
+    [data-testid="stMain"] button[data-testid="stBaseButton-primaryFormSubmit"] *,
+    [data-testid="stMain"] button[data-testid="stBaseButton-primary"] * {{
+        color: #FFFFFF !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+    }}
+
+    /* Logo dalam kotak putih */
+    .nfc-logo {{
+        background: #FFFFFF;
+        border-radius: 8px;
+        padding: 6px 10px;
+        width: 150px;
+        margin-top: -2.5rem;
+        margin-bottom: 0.9rem;
+    }}
+    .nfc-logo img {{
+        width: 100%;
+        display: block;
+    }}
+
+    /* Nama aplikasi dan "Logged in as" dirapatkan */
+    .nfc-side-name {{
+        color: #FFFFFF;
+        font-weight: 700;
+        font-size: 1rem;
+        margin: 0;
+        line-height: 1.3;
+    }}
+    .nfc-side-user {{
+        color: #AEB6C6;
+        font-size: 0.85rem;
+        margin: 0.1rem 0 0 0;
+        line-height: 1.3;
+    }}
+
+    /* Anak panah turun sedikit */
+    [data-testid="stSidebarCollapseButton"] {{
+        margin-top: 0.8rem;
+    }}
+
+    /* Menu yang dilukis sendiri */
+    [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] {{
+        border-radius: 8px;
+    }}
+    [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] * {{
+        color: #FFFFFF !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"][aria-current="page"] {{
+        background-color: rgba(255, 255, 255, 0.15);
+    }}
+
+    /* Logout di paling bawah sidebar */
+    [data-testid="stSidebarContent"] {{
+        display: flex;
+        flex-direction: column;
+        min-height: 100vh;
+    }}
+    [data-testid="stSidebarUserContent"] {{
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 auto;
+        min-height: calc(100vh - 1rem);
+    }}
+    [data-testid="stSidebarUserContent"] > div {{
+        flex: 1 1 auto;
+        display: flex;
+        flex-direction: column;
+    }}
+    [data-testid="stSidebar"] .st-key-logout_btn {{
+        margin-top: auto;
+        padding-bottom: 0.1rem;
+    }}
+
+    #MainMenu, footer {{ visibility: hidden; }}
+</style>
+"""
+
+
+def apply_style() -> None:
+    st.markdown(_CSS, unsafe_allow_html=True)
+
+
+def show_header() -> None:
+    st.markdown(f'<p class="nfc-title">{config.APP_NAME}</p>', unsafe_allow_html=True)
+    st.markdown(
+        f'<p class="nfc-tagline">{config.APP_TAGLINE}</p>', unsafe_allow_html=True
+    )
+
+
+def is_logged_in() -> bool:
+    return st.session_state.get("lecturer_id") is not None
+
+
+def logout() -> None:
+    for key in ("lecturer_id", "lecturer_name"):
+        st.session_state.pop(key, None)
+
+
+@st.fragment(run_every=1)
+def _lock_countdown() -> None:
+    """Counts down by itself every second, then reloads the login form."""
+    left = login_guard.longest_lock()
+    if left <= 0:
+        st.rerun()  # lock finished, so show the form again
+    else:
+        st.error(
+            f"Too many failed attempts. The login form is locked. "
+            f"Try again in {left} second(s)."
+        )
+
+
+def _show_login_form() -> None:
+    """Draw the login page."""
+    _, middle, _ = st.columns([1, 1.2, 1])
+    with middle:
+        show_header()
+
+        # If locked, show the countdown instead of the form (also after refresh)
+        if login_guard.longest_lock() > 0:
+            _lock_countdown()
+            return
+
+        with st.form("login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button(
+                "Login", type="primary", use_container_width=True
+            )
+
+        if not submitted:
+            return
+
+        if not username.strip() or not password:
+            st.warning("Please enter both username and password.")
+            return
+
+        try:
+            lecturer = auth_service.authenticate(username, password)
+        except Exception:
+            st.error("The system could not check your login. Please try again later.")
+            return
+
+        if lecturer is None:
+            login_guard.record_failure(username)
+            if login_guard.longest_lock() > 0:
+                st.rerun()  # 5th wrong attempt: switch to the countdown now
+            st.error("Incorrect username or password.")
+            return
+
+        login_guard.clear(username)
+        st.session_state["lecturer_id"] = lecturer["lecturer_id"]
+        st.session_state["lecturer_name"] = lecturer["lecturer_name"]
+        st.rerun()
+
+
+def require_login() -> None:
+    """
+    Call this at the top of EVERY page.
+    If the lecturer is not logged in, show the login form and stop the page.
+    """
+    apply_style()
+    if not is_logged_in():
+        _show_login_form()
+        st.stop()
+
+
+def _logo_html() -> str:
+    """The logo as a plain image (no fullscreen button, cannot be enlarged)."""
+    if not LOGO_PATH.exists():
+        return ""
+    encoded = base64.b64encode(LOGO_PATH.read_bytes()).decode()
+    return (
+        '<div class="nfc-logo">'
+        f'<img src="data:image/png;base64,{encoded}" alt="UTeM">'
+        "</div>"
+    )
+
+
+def show_sidebar(pages: list) -> None:
+    """Logo, app name, user, page menu. Logout sits alone at the bottom."""
+    with st.sidebar:
+        st.markdown(_logo_html(), unsafe_allow_html=True)
+        st.markdown(
+            f'<p class="nfc-side-name">{config.APP_NAME}</p>'
+            f'<p class="nfc-side-user">Logged in as '
+            f'{html.escape(st.session_state["lecturer_name"])}</p>',
+            unsafe_allow_html=True,
+        )
+        st.divider()
+        for page in pages:
+            st.page_link(page)
+
+        if st.button("Logout", use_container_width=True, key="logout_btn"):
+            logout()
+            st.rerun()

@@ -1,0 +1,10 @@
+streamlit
+mysql-connector-python
+python-dotenv
+pandas
+openpyxl
+reportlab
+bcrypt
+tzdata
+requests
+flask
